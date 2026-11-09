@@ -1,0 +1,17 @@
+spring:
+  data:
+    redis:
+      host: localhost
+      port: 6379
+  datasource:
+    url: jdbc:mysql://localhost:3306/gateway_auth?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+    username: root
+    password: root
+
+jwt:
+  # 本地开发用的弱密钥，仅用于测试
+  secret: dev-secret-key-for-local-testing-not-for-production-use-abc!
+
+logging:
+  level:
+    com.example.gateway: DEBUG

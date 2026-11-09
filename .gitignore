@@ -1,0 +1,33 @@
+# Maven
+target/
+*.iml
+.idea/
+
+# Eclipse
+.classpath
+.project
+.settings/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.local
+
+# Build
+build/
+out/
+
+# Java
+*.class
+*.jar
+*.war
+
+# Trae
+.trae/local/

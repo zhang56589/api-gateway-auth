@@ -1,0 +1,145 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway-auth
+
+  # Gateway 配置
+  cloud:
+    gateway:
+      # 全局过滤器链顺序由 filter 内部 @Order 控制，此处只配路由
+      routes:
+        # ====== 认证接口（白名单，无需 Token）======
+        - id: auth-route
+          uri: no://op                 # 认证接口由网关自身 AuthController 处理，不转发
+          predicates:
+            - Path=/auth/**
+        # ====== Actuator 健康检查（白名单）======
+        - id: actuator-route
+          uri: no://op
+          predicates:
+            - Path=/actuator/**
+
+        # ====== 演示业务路由：订单服务 ======
+        - id: order-service
+          uri: http://httpbin.org/post    # 演示用 httpbin, 真实环境换成 http://order-service:8081
+          predicates:
+            - Path=/api/order/**
+          metadata:
+            required-roles: ROLE_USER    # 需要 USER 以上权限
+            sign-required: true          # 强制签名校验
+
+        # ====== 演示业务路由：后台管理服务 ======
+        - id: admin-service
+          uri: http://httpbin.org/get     # 演示用
+          predicates:
+            - Path=/api/admin/**
+          metadata:
+            required-roles: ROLE_ADMIN   # 仅 ADMIN 可访问
+            sign-required: false
+
+  # Redis 配置
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: 0
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+          max-wait: 3000ms
+
+  # MySQL 配置（用于 AuthController 查用户）
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/gateway_auth?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+# MyBatis-Plus
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+  global-config:
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+# Actuator 暴露
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always
+
+# ====== JWT 配置 ======
+jwt:
+  secret: ${JWT_SECRET:change-me-to-a-strong-secret-key-with-32-bytes-minimum!}
+  access-ttl-seconds: ${JWT_ACCESS_TTL:1800}       # Access Token 30 分钟
+  refresh-ttl-seconds: ${JWT_REFRESH_TTL:604800}   # Refresh Token 7 天
+  issuer: api-gateway-auth
+  # 白名单路径（完全跳过认证 + 签名校验）
+  whitelist:
+    - /auth/login
+    - /auth/refresh
+    - /auth/logout
+    - /actuator/health
+    - /actuator/info
+
+# ====== 限流配置 ======
+ratelimit:
+  # 是否启用限流总开关
+  enabled: true
+  # 默认限流桶（所有路由兜底值）
+  default:
+    # 令牌桶容量
+    capacity: 100
+    # 填充速率：每秒新增 token 数
+    refill-rate: 10
+  # 按用户维度限流
+  per-user:
+    enabled: true
+    capacity: 50
+    refill-rate: 5
+  # 按 IP 维度限流
+  per-ip:
+    enabled: true
+    capacity: 200
+    refill-rate: 20
+  # 按接口路径维度限流
+  per-path:
+    enabled: true
+    capacity: 1000
+    refill-rate: 100
+
+# ====== 签名校验配置 ======
+sign:
+  app-secret: ${SIGN_APP_SECRET:demo-app-secret-change-in-production-please!}
+  # 时间窗口（秒），±WINDOW
+  timestamp-window: 300
+  # nonce 防重放 TTL（秒）
+  nonce-ttl: 300
+  # HTTP 头名约定
+  header:
+    timestamp: X-Timestamp
+    nonce: X-Nonce
+    signature: X-Signature
+
+# ====== 日志 ======
+logging:
+  level:
+    root: INFO
+    com.example.gateway: DEBUG
+    org.springframework.cloud.gateway: WARN
+  pattern:
+    console: "%d{HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-}] %logger{36} - %msg%n"

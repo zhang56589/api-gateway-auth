@@ -1,0 +1,99 @@
+services:
+  # ==========================================================================
+  # MySQL —— 自动挂载 sql/init.sql 建库建表
+  # ==========================================================================
+  mysql:
+    image: mysql:8
+    container_name: gw-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: gateway_auth
+      TZ: Asia/Shanghai
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 首次启动自动挂载初始化脚本
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    command: >
+      --default-authentication-plugin=mysql_native_password
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-root}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - gw-net
+
+  # ==========================================================================
+  # Redis —— Gateway 依赖（JWT 黑名单、限流 Lua、签名 nonce）
+  # ==========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: gw-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - gw-net
+
+  # ==========================================================================
+  # API Gateway —— 多阶段构建
+  # ==========================================================================
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: api-gateway-auth:1.0.0
+    container_name: gw-gateway
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_PROFILES_ACTIVE: docker
+      # 关键密钥 —— 必须在 .env 覆盖（生产环境）
+      JWT_SECRET: ${JWT_SECRET:-please-change-in-docker-compose-env-file-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx}
+      SIGN_APP_SECRET: ${SIGN_APP_SECRET:-please-change-in-production-app-secret-please!!xxxxxxxxxxxxxxx}
+      # 内部服务名（Docker Compose 网络内 DNS）
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_USERNAME: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: gateway_auth
+      JAVA_OPTS: "-Xms256m -Xmx512m -XX:+UseZGC"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/actuator/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    networks:
+      - gw-net
+
+networks:
+  gw-net:
+    driver: bridge
+
+volumes:
+  mysql-data:
+  redis-data:
