@@ -1,0 +1,127 @@
+好，代码事实全部采集完毕。逐条输出。
+
+1. order 值及原因
+① 结论：order = -80，硬编码常量 ORDER = -80，通过 getOrder() 返回。排在 AuthGlobalFilter(-90) 之后、RateLimitFilter(-60) 之前。原因：黑名单校验依赖 AuthGlobalFilter 已解析出的 ATTR_JTI；黑名单本质是"强制失效"，应在后续业务 filter（RBAC、限流、签名）之前拦截。
+② 代码依据
+ReplayProtectFilter.java L40：private static final int ORDER = -80;
+L89-92： 
+@Override
+public int getOrder() {
+    return ORDER;
+}
+
+无 @Order 注解。
+③ 代码中未体现：源码未显式写"为什么不能用 -79 或 -81"。
+
+2. 读写了哪些 exchange attribute、请求头、响应头
+① 结论
+② 代码依据
+exchange attribute 读：L57：String jti = exchange.getAttribute(AuthGlobalFilter.ATTR_JTI);
+确认 ReplayProtectFilter L55-71 全段：没有 .mutate()、.header()、.response.getHeaders().set() 任何 mutate 或 header 操作。
+确认不写 exchange attribute：全文没有 exchange.getAttributes().put(...)。
+③ 代码中未体现：ReplayProtectFilter 是 7 个 GlobalFilter 中最轻的——只读一个 jti，不写任何东西。
+
+3. 调用了哪些外部依赖、分别调了什么方法
+① 结论：依赖 3 个 Spring Bean：TokenBlacklist、JwtProperties、ObjectMapper。只有 TokenBlacklist 实际走 Redis。
+② 代码依据
+关键调用链：ReplayProtectFilter.filter() → blacklist.isBlacklisted(jti) → TokenBlacklist.java L72：
+return Boolean.TRUE.equals(redis.hasKey(KEY_PREFIX + jti));  // KEY_PREFIX = "jwt:bl:"
+Redis 命令 = EXISTS jwt:bl:{jti}。
+③ 代码中未体现：jwtProperties 字段声明但未使用——疑似遗留依赖/预留配置。
+
+4. 异常路径处理
+① 结论：自己写 response（不是抛异常让全局处理器兜底）。仅一种拦截分支走 writeUnauthorized，返回 401 + JSON body。Redis 异常没有 catch，会向上穿透。
+② 代码依据
+拦截分支（唯一）：
+writeUnauthorized 实现（L73-87）——和 AuthGlobalFilter 的几乎相同：
+private Mono<Void> writeUnauthorized(ServerWebExchange exchange, String message) {
+    ServerHttpResponse response = exchange.getResponse();
+    response.setStatusCode(HttpStatus.UNAUTHORIZED);   // 401
+    response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+
+    ApiResponse<Void> body = ApiResponse.fail(ApiResponse.UNAUTHORIZED, message);  // code=401
+    byte[] bytes;
+    try {
+        bytes = objectMapper.writeValueAsBytes(body);
+    } catch (JsonProcessingException e) {
+        bytes = ("{\"code\":401,\"message\":\"Token revoked\"}").getBytes(StandardCharsets.UTF_8);
+    }
+    DataBuffer buffer = response.bufferFactory().wrap(bytes);
+    return response.writeWith(Mono.just(buffer));
+}
+放行分支（两个）：
+jti 为空 → 直接 return chain.filter(exchange)（白名单请求）
+黑名单检查返回 false → 直接 return chain.filter(exchange)
+③ 代码中未体现：filter() 方法体内没有 try/catch 包裹 blacklist.isBlacklisted 的调用。
+
+5. Redis 不可用时是 fail-open 还是 fail-close？catch 块代码、EXISTS 查询有没有本地缓存
+① 结论：fail-close。Redis 不可用时，Lettuce 连接抛异常一路向上穿透（ReplayProtectFilter → TokenBlacklist → StringRedisTemplate 均无 catch），请求会返回 500 或由 Spring Cloud Gateway 默认异常处理器处理。没有本地缓存。
+② 代码依据
+ReplayProtectFilter 里 L55-71 的完整 filter 方法体——没有 try/catch：
+public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+    String jti = exchange.getAttribute(AuthGlobalFilter.ATTR_JTI);
+    if (jti == null || jti.isBlank()) {
+        return chain.filter(exchange);
+    }
+    // ❌ 这里没有 try { ... } catch (Exception e) { ... }
+    if (blacklist.isBlacklisted(jti)) {
+        String traceId = TraceIdHolder.get();
+        log.warn("[replay] token is blacklisted jti={}, traceId={}", jti, traceId);
+        return writeUnauthorized(exchange, "Token has been revoked or logged out");
+    }
+    return chain.filter(exchange);
+}
+TokenBlacklist.isBlacklisted 也没有 catch——就是一行直接调：
+public boolean isBlacklisted(String jti) {
+    if (jti == null || jti.isBlank()) {
+        return false;
+    }
+    return Boolean.TRUE.equals(redis.hasKey(KEY_PREFIX + jti));  // ⚠️ 无 catch
+}
+对比同项目 RateLimiter.tryAcquire（order=-60 限流 filter 下游）的 Redis 调用： RateLimiter.java L60-63 有：
+if (result == null || result.size() < 2) {
+    // Redis 异常兜底：fail-open（不拦截，让请求过去，保证可用性）
+    log.error("[ratelimit] Lua script returned null/invalid, fail-open key={}", bucketKey);
+    return Result.pass(0);
+}
+限流是 fail-open，黑名单是 fail-close——同项目两种策略，完全不对称。
+本地缓存：全文没有任何 Cache/Caffeine/Guava Cache/ConcurrentHashMap 做缓存。EXISTS 每次都直接走 Redis。
+额外发现：RedisConfig.java L77-87 注册了一个 RedisHealthProbe Bean（探测 Redis 连通性的函数式接口），但ReplayProtectFilter 和 TokenBlacklist 都没有注入它——probe 只是个"可按需使用"的 Bean，实际运行时没有 fail-open 降级逻辑。
+③ 代码中未体现：无本地缓存、无连接超时降级、无 fail-open 分支。
+
+6. 单元测试
+① 结论：ReplayProtectFilter 本身没有单元测试。但它依赖的 TokenBlacklist 有一份 Testcontainers 集成测试。
+② 代码依据
+src/test 下无 ReplayProtectFilterTest、无任何 test 文件引用 ReplayProtectFilter。
+TokenBlacklistTest 覆盖的 case（Testcontainers 起真实 Redis 容器，不是 Mockito）：
+未覆盖的 case（对 ReplayProtectFilter 有价值但没测）：
+Redis 不可用时 ReplayProtectFilter 的行为（fail-close 穿透——项目里 RateLimiter 有 fail-open 分支并在注释里写明，ReplayProtectFilter 没有，也没有对应测试）
+ReplayProtectFilter 自己的白名单 jti==null 放行分支
+ReplayProtectFilter 的 writeUnauthorized 401 响应体结构
+③ 代码中未体现：ReplayProtectFilter 的 filter() 方法整体无测试覆盖。
+
+额外代码观察（非用户问题，但值得注意）
+jwtProperties 字段声明但未使用——ReplayProtectFilter 构造器注入了 JwtProperties，但 filter() 方法体内完全没有调它的任何 getter。这是一个未使用依赖。
+限流 fail-open vs 黑名单 fail-close 不对称——同项目内，Redis 不可用时 RateLimitFilter 会放行（fail-open 保可用性），ReplayProtectFilter 会穿透异常（fail-close 保安全性）。设计意图合理（被踢的 Token 绝不能因为 Redis 挂了就放过），但 RateLimiter 有显式注释写明 "fail-open"，ReplayProtectFilter 没有显式注释说明这个设计决策。
+doFinally——ReplayProtectFilter 没有 TraceIdFilter 那种 doFinally 清理逻辑（它自己不写 MDC/ThreadLocal，清理的事 TraceIdFilter 已经做了）。
+
+与 README 描述不一致的地方
+未发现（按约定本次不读 README；若需要交叉验证请显式授权）。
+
+类型 | 读 | 写
+exchange attribute | gatewayJti（AuthGlobalFilter.ATTR_JTI） | 无
+原请求头 | 无 | —
+下游转发请求头 | — | 无（不 mutate request）
+响应头 | — | 无
+依赖 | 类型 | 调用位置 | 方法 | 说明
+TokenBlacklist | Service（内部用 Redis） | L64 | isBlacklisted(jti) | 唯一的外部调用，内部走 StringRedisTemplate.hasKey("jwt:bl:" + jti)
+JwtProperties | Config | 代码中未体现 | — | 字段声明在 L43、构造器参数在 L48，但 filter() 方法体内没有调用任何 jwtProperties 的 getter
+ObjectMapper | Jackson | L81 | writeValueAsBytes(body) | 仅用于写 401 响应体（和 AuthGlobalFilter 的 JsonProcessingException fallback 同结构）
+分支 | 代码位置 | message
+jti 存在且在黑名单 | L64-68 | "Token has been revoked or logged out"
+Nested 类 | 测试方法 | 内容 | Redis 行为
+Operations | addAndCheck | addToBlacklist("jti-001", 60) → isBlacklisted 返回 true | ✅ 真实 SET NX EX + EXISTS
+Operations | notExist | isBlacklisted("never-seen") 返回 false | ✅ EXISTS 不存在的 key
+Operations | blankJtiOrZeroTtl | 空白 jti/ttl≤0 拒绝写入 | ✅ 参数校验分支（不落 Redis）
+DynamicTtl | viaJwtService | 用 JwtService 发真实 Token → blacklistToken → isBlacklisted(jti) | ✅ parseAllowExpired + remainingSeconds + addToBlacklist
+DynamicTtl | autoExpire | TTL=2s → 等 3s → isBlacklisted 变 false | ✅ Redis 自动过期

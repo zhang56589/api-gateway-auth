@@ -1,0 +1,169 @@
+好，代码事实全部采集完毕。逐条输出。
+
+1. order 值及原因
+① 结论：order = -90，硬编码常量 ORDER = -90，通过 getOrder() 返回。是 7 个 GlobalFilter 中第二前置（仅 TraceIdFilter 的 -100 更小）。原因：TraceId 之后就应该做认证，之后所有 filter（ReplayProtect / RbacAuth / RateLimit / SignVerify）都依赖 Auth 解析出的 ATTR_CLAIMS / ATTR_JTI / 可信请求头。
+② 代码依据
+AuthGlobalFilter.java L46：private static final int ORDER = -90;
+L158-161： 
+@Overridepublic int getOrder() {
+    return ORDER;
+}
+
+无 @Order 注解。
+③ 代码中未体现：源码未显式注释"为什么不能用 -91 或 -89"——但从依赖关系可推断（下游 4 个 filter 都用它写的 attribute）。
+
+2. 读写了哪些 exchange attribute、请求头、响应头
+① 结论
+② 代码依据
+exchange attribute 写：L110-112： 
+mutatedExchange.getAttributes().put(AuthGlobalFilter.ATTR_CLAIMS, claims);
+mutatedExchange.getAttributes().put(AuthGlobalFilter.ATTR_JTI, claims.getId());
+mutatedExchange.getAttributes().put(AuthGlobalFilter.ATTR_USER_ID, userId);
+
+常量定义：L120-122： 
+public static final String ATTR_CLAIMS = "gatewayJwtClaims";public static final String ATTR_JTI = "gatewayJti";public static final String ATTR_USER_ID = "gatewayUserId";
+
+原请求头读：L70：exchange.getRequest().getHeaders().getFirst(JwtConstants.AUTHORIZATION_HEADER)
+下游请求头写（L100-105）： 
+ServerHttpRequest mutated = exchange.getRequest().mutate()
+        .header(JwtConstants.HEADER_USER_ID, userId)
+        .header(JwtConstants.HEADER_USERNAME, username != null ? username : "")
+        .header(JwtConstants.HEADER_ROLES, roles != null ? String.join(",", roles) : "")
+        .header(JwtConstants.HEADER_TOKEN_TYPE, JwtConstants.TYPE_ACCESS)
+        .build();
+
+确认：AuthGlobalFilter 全文没有 exchange.getResponse().getHeaders().set(...) 或类似写响应头的代码。
+③ 代码中未体现：AuthGlobalFilter 不读上游 exchange attribute（即不读 TraceIdFilter 写的 gatewayTraceId）。
+
+3. 调用了哪些外部依赖、分别调了什么方法
+① 结论：AuthGlobalFilter 自己不直接调 Redis / MySQL。只依赖 3 个 Spring Bean：JwtService、JwtProperties、ObjectMapper。黑名单检查和 Redis 操作在下游 ReplayProtectFilter里，AuthGlobalFilter 不调。
+② 代码依据
+③ 代码中未体现：AuthGlobalFilter 不直接访问 Redis / DB。黑名单链路是 AuthGlobalFilter 写 ATTR_JTI → ReplayProtectFilter 读 ATTR_JTI → TokenBlacklist.isBlacklisted(jti) 查 Redis。
+
+4. 异常路径处理
+① 结论：AuthGlobalFilter 自己写 response（不是抛异常让全局异常处理器兜底）。有 4 种拦截分支全走 writeUnauthorized(exchange, msg)，返回 401 + JSON body。
+② 代码依据
+拦截分支（全部调用 writeUnauthorized）：
+writeUnauthorized 实现（L142-156）：
+private Mono<Void> writeUnauthorized(ServerWebExchange exchange, String message) {
+    ServerHttpResponse response = exchange.getResponse();
+    response.setStatusCode(HttpStatus.UNAUTHORIZED);   // 401
+    response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+
+    ApiResponse<Void> body = ApiResponse.fail(ApiResponse.UNAUTHORIZED, message);  // code=401
+    byte[] bytes;
+    try {
+        bytes = objectMapper.writeValueAsBytes(body);
+    } catch (JsonProcessingException e) {
+        bytes = ("{\"code\":401,\"message\":\"Unauthorized\"}").getBytes(StandardCharsets.UTF_8);
+    }
+    DataBuffer buffer = response.bufferFactory().wrap(bytes);
+    return response.writeWith(Mono.just(buffer));
+}
+响应体结构（ApiResponse record，L13-18）：{code, message, traceId, data}，其中 traceId = TraceIdHolder.get()（从 ThreadLocal/MDC 取值，应该是 TraceIdFilter 写的）。
+③ 代码中未体现：AuthGlobalFilter 里白名单路径（L64）和校验通过路径（L116）没有异常处理——直接 return chain.filter(exchange) 放行。
+
+5. parseAllowExpired 实现 / remainingSeconds 计算 / Access+Refresh jti 黑名单
+这三个问题中，只有 isAccessToken() 的调用者是 AuthGlobalFilter。parseAllowExpired、remainingSeconds、黑名单写入都在 AuthGlobalFilter 之外（分别在 JwtService、TokenBlacklist、AuthController），AuthGlobalFilter 自己不涉及。
+5a. parseAllowExpired 实现
+① 结论：JwtService 里的方法。签名失败/格式错还是抛 JwtValidationException；只有 ExpiredJwtException 被 catch 后取出 ex.getClaims() 返回。
+② 代码依据 — JwtService.java L128-143：
+public Claims parseAllowExpired(String token) {
+    if (token == null || token.isBlank()) {
+        throw new JwtValidationException("Token is empty");
+    }
+    try {
+        return Jwts.parser()
+                .verifyWith(signingKey)
+                .requireIssuer(props.getIssuer())
+                .build()
+                .parseSignedClaims(token)
+                .getPayload();
+    } catch (ExpiredJwtException ex) {
+        // 关键：过期 Token 也要能取到 claims，才能算剩余时间写黑名单 TTL=0~60s
+        return ex.getClaims();
+    }
+}
+注意：与 parse() 对比——parse() 在 L95-96 重新抛出 ExpiredJwtException 包装成 "Token expired"，而 parseAllowExpired 直接 return。
+5b. remainingSeconds 计算
+① 结论：(exp.getTime() - System.currentTimeMillis()) / 1000，再 Math.max(0, remaining)。当 exp claim 缺失时兜底用 accessTtlSeconds。
+② 代码依据 — JwtService.java L118-125：
+public long remainingSeconds(Claims claims) {
+    Date exp = claims.getExpiration();
+    if (exp == null) {
+        return props.getAccessTtlSeconds(); // 兜底：无 exp claim 时用 access ttl
+    }
+    long remaining = (exp.getTime() - System.currentTimeMillis()) / 1000;
+    return Math.max(0, remaining);
+}
+计算结果：已过期 Token 返回 0（被 max 兜底），TokenBlacklist.addToBlacklist 收到 ttlSec <= 0 会拒绝写入（见下文 5c）。
+5c. Access 和 Refresh 的 jti 是否都写黑名单
+① 结论：AuthGlobalFilter 自己不做任何黑名单写入或检查。黑名单链路分两部分：
+黑名单写入（AuthController）：logout 同时黑名单 Access + Refresh；refresh 只黑名单旧 Refresh（Refresh 一次性使用）。
+黑名单检查（ReplayProtectFilter, order=-80）：用 AuthGlobalFilter 写的 ATTR_JTI 查 Redis，但只对 Access Token 的 jti 查（因为 Refresh 不经过 AuthGlobalFilter——Refresh 走 /auth/refresh 是白名单路径，AuthGlobalFilter 不解析它，所以 ATTR_JTI 不会被写入）。
+② 代码依据
+写入侧 — AuthController.java：
+黑名单 TTL 计算链：blacklistToken() → parseAllowExpired(token) → claims.getId() + remainingSeconds(claims) → addToBlacklist(jti, ttlSec) → Redis jwt:bl:{jti} SET NX EX ttlSec。
+TokenBlacklist.java L56-65：
+public void blacklistToken(String token, JwtService jwtService) {
+    try {
+        Claims claims = jwtService.parseAllowExpired(token);
+        String jti = claims.getId();
+        long remaining = jwtService.remainingSeconds(claims);
+        addToBlacklist(jti, remaining);
+    } catch (Exception ex) {
+        log.warn("[blacklist] failed to blacklist token: {}", ex.getMessage());
+    }
+}
+检查侧 — ReplayProtectFilter.java L57-58：
+String jti = exchange.getAttribute(AuthGlobalFilter.ATTR_JTI);if (jti == null || jti.isBlank()) { ... }  // 白名单路径（含 /auth/refresh）不会有 jti，直接放行if (blacklist.isBlacklisted(jti)) { ... }   // Redis key = jwt:bl:{jti}
+关键推论：Refresh Token 不经过 AuthGlobalFilter（/auth/refresh 是白名单），所以 ReplayProtectFilter 不会对 Refresh 查黑名单——但 AuthController.refresh 自己在 L108 主动查了 blacklist.isBlacklisted(jti)。这是 Refresh 的双层保护。
+③ 代码中未体现：AuthGlobalFilter 里完全没有 TokenBlacklist 的 import、字段、方法调用。
+
+6. 单元测试
+① 结论：代码中未体现 AuthGlobalFilter 的单元测试类。JwtServiceTest 存在但只测 JwtService 编解码，不测 Filter 的 WebExchange 交互、Mutate Request 注入头、Exchange Attributes 写入、白名单逻辑。
+② 代码依据
+src/test 目录共 4 个文件：
+src/test/java/com/example/gateway/RateLimiterTest.java       ← RateLimiter（令牌桶 + Lua）
+src/test/java/com/example/gateway/SignVerifyTest.java        ← SignVerifier（HMAC-SHA256）
+src/test/java/com/example/gateway/TokenBlacklistTest.java    ← TokenBlacklist（Redis 黑名单）
+src/test/java/com/example/gateway/JwtServiceTest.java        ← JwtService（编解码 + 过期边界）
+无 AuthGlobalFilterTest，无任何 test 文件引用 AuthGlobalFilter 字样。
+JwtServiceTest 覆盖的 case（纯 JwtService，不涉及 Filter 层）：
+③ 代码中未体现：AuthGlobalFilter 的白名单判断、Mutate Request 注入头、Exchange Attributes 写入、writeUnauthorized 响应体——全部无测试覆盖。
+
+额外代码观察（非用户问题，但对理解链路有价值）
+AuthGlobalFilter 是唯一不做 Redis 访问的认证节点——ReplayProtectFilter（order=-80）才查黑名单。Auth 解耦了"认证"与"防重放"两个关注点。
+白名单是 AuthGlobalFilter 做、白名单也是 ReplayProtectFilter、RbacAuthFilter、SignVerifyFilter 各自再次判断——每个 filter 都用 ATTR_CLAIMS == null 作为"这是白名单请求"的标志，而非共享白名单判断结果。
+Refresh Token 的黑名单检查是 AuthController 主动做的（L108 blacklist.isBlacklisted(jti)），因为 Refresh 走白名单路径不经过 AuthGlobalFilter，ReplayProtectFilter 也不会触发。这一层容易被忽视。
+writeUnauthorized 里 JsonProcessingException 兜底硬编码 {"code":401,"message":"Unauthorized"}——这个 fallback 没有 traceId（和正常 ApiResponse.fail 里带 traceId 的 JSON 结构不一致），但实际上 ObjectMapper 几乎不会在写简单字符串时失败，兜底几乎走不到。
+
+类型 | 读 | 写
+exchange attribute | 无（AuthGlobalFilter 是第二个 filter，上游 TraceIdFilter 没被它读） | gatewayJwtClaims / gatewayJti / gatewayUserId（三 key）
+原请求头 | Authorization（JwtConstants.AUTHORIZATION_HEADER） | —
+下游转发请求头 | — | X-User-Id / X-Username / X-Roles / X-Token-Type
+响应头 | — | 无（AuthGlobalFilter 不写 response headers）
+依赖 | 类型 | 调用位置 | 方法 | 代码
+JwtService | Service | L83 | parse(token) | claims = jwtService.parse(token);
+JwtService | Service | L90 | isAccessToken(claims) | if (!jwtService.isAccessToken(claims))
+JwtProperties | Config | L126 | getWhitelist() | List<String> list = jwtProperties.getWhitelist();
+ObjectMapper | Jackson | L150 | writeValueAsBytes(body) | JSON 序列化响应体
+JwtConstants | 常量类 | L70 等 | 静态常量引用 | AUTHORIZATION_HEADER, BEARER_PREFIX, HEADER_*
+分支 | 代码位置 | message
+Authorization 头缺失或不以 "Bearer " 开头 | L71-74 | "Missing or malformed Authorization header"
+Token 为空串 | L76-78 | "Token is empty"
+JwtService.parse() 抛 JwtValidationException | L84-87 | ex.getMessage()（透传 JwtService 的错误信息）
+Token 类型不是 Access | L90-93 | "Not an access token"
+入口 | Access | Refresh | 代码
+POST /auth/logout | ✅ 黑名单（L152-154） | ✅ 黑名单（L156-159） | 两者都调 blacklist.blacklistToken(token, jwtService)
+POST /auth/refresh | ❌ 不黑名单旧 Access | ✅ 黑名单旧 Refresh（L122） | 一次性使用：blacklist.blacklistToken(refreshToken, jwtService)
+Nested 类 | 测试方法 | 内容
+IssueAccessToken | ok | Access Token 携带 roles，subject/username/roles 正确
+IssueAccessToken | nullRoles | roles=null 时兜底空列表
+IssueRefreshToken | ok | Refresh Token 不携带 username/roles
+TypeCheck | accessNotRefresh / refreshNotAccess | type claim 硬区分
+Signature | wrongSecret | 密钥不匹配 → JwtValidationException
+Expiration | beforeExpire / afterExpire | 过期边界
+Expiration | allowExpiredForBlacklist | parseAllowExpired 过期 Token 仍取 claims
+Expiration | remainingOk | remainingSeconds 正常返回
+Invalid | empty / tampered | 空 Token / 伪造 Token

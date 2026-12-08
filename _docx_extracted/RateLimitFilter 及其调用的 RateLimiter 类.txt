@@ -1,0 +1,95 @@
+以下是基于源码的逐条回答：
+
+---
+
+## 1. 三维度限流的具体执行顺序 + 完整方法体
+
+**顺序：user → ip → api（path）**，严格按源码书写顺序依次检查。
+
+`RateLimiter.multiDimensionalCheck()` 完整方法体（[RateLimiter.java:77-99](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/ratelimit/RateLimiter.java#L77-L99)）：
+
+```java
+public MultiResult multiDimensionalCheck(String userId, String ip, String path) {
+    long now = System.currentTimeMillis();
+
+    // 用户维度
+    if (props.getPerUser().isEnabled()) {
+        Result r = tryAcquire("user", userId != null ? userId : "anon",
+                props.getPerUser().getCapacity(), props.getPerUser().getRefillRate());
+        if (r.throttled()) return new MultiResult(r, "user");
+    }
+    // IP 维度
+    if (props.getPerIp().isEnabled()) {
+        Result r = tryAcquire("ip", ip != null ? ip : "unknown",
+                props.getPerIp().getCapacity(), props.getPerIp().getRefillRate());
+        if (r.throttled()) return new MultiResult(r, "ip");
+    }
+    // 路径维度
+    if (props.getPerPath().isEnabled()) {
+        Result r = tryAcquire("api", path != null ? path : "/",
+                props.getPerPath().getCapacity(), props.getPerPath().getRefillRate());
+        if (r.throttled()) return new MultiResult(r, "api");
+    }
+    return MultiResult.pass();
+}
+```
+
+---
+
+## 2. 并行还是串行？失败后其他已发出的 Lua 调用怎么处理？
+
+**是 for-if 串行，完全不并行。**
+
+代码依据：
+- `multiDimensionalCheck()` 是**纯同步 Java 方法**，没有任何 Reactor 操作符（无 `Mono.zip`、无 `flatMap`、无 `parallel`）。
+- 内部调用的 `tryAcquire()` 同样是**同步阻塞**方法（[RateLimiter.java:52](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/ratelimit/RateLimiter.java#L52)）：
+
+```java
+List<Long> result = redis.execute(
+        rateLimitScript,
+        Arrays.asList(bucketKey),
+        String.valueOf(capacity),
+        String.valueOf(refillRate),
+        String.valueOf(nowMillis)
+);
+```
+
+这里用的是 `StringRedisTemplate`（非 ReactiveRedisTemplate），`redis.execute()` 是同步阻塞调用。
+
+**因此不存在"某个维度失败后其他已发出的 Lua 调用"这种情况**——串行执行，前一个返回后才会发起下一个 Redis 请求。**代码中未体现回滚逻辑**（也不需要，因为每次 Lua 本身就是原子的令牌桶操作，消费一个 token）。
+
+---
+
+## 3. Retry-After 的值来自哪次 Lua 调用？
+
+**来自"第一个触发 throttled 的维度"对应的那次 Lua 调用返回值**。
+
+调用链：
+1. `RateLimitFilter.filter()` 第76行拿到 `MultiResult check`
+2. 第79行 `check.retryAfter()` → 调 `MultiResult.retryAfter()`（[RateLimiter.java:119](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/ratelimit/RateLimiter.java#L119)）返回内部 `result.retryAfterSeconds`
+3. 这个 `Result` 对象就是 `multiDimensionalCheck()` 里**第一个被限流的** `tryAcquire()` 返回值（因为短路 return 了）
+4. `tryAcquire()` 第66行从 Lua 返回列表取第二个元素：`long retryAfter = result.get(1);`
+
+最终 Filter 用这个值设置响应头（[RateLimitFilter.java:108](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/filter/RateLimitFilter.java#L108)）：
+```java
+response.getHeaders().set("Retry-After", String.valueOf(Math.max(retryAfter, 1)));
+```
+
+---
+
+## 4. 有没有短路逻辑？
+
+**有，且非常明确。** 每个维度检查完立即判断 throttled，命中就 `return`，后面的维度**完全不会被执行**（不会发 Lua 调用）。
+
+代码依据（三个 return 语句）：
+- [RateLimiter.java:84](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/ratelimit/RateLimiter.java#L84) → user 维度命中直接 return
+- [RateLimiter.java:90](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/ratelimit/RateLimiter.java#L90) → ip 维度命中直接 return
+- [RateLimiter.java:96](file:///C:/Users/zhang/Desktop/jlu/28/code/api-gateway-auth/src/main/java/com/example/gateway/ratelimit/RateLimiter.java#L96) → api 维度命中直接 return
+
+此外，每个维度还有一个**开关级短路**：`if (props.getXxx().isEnabled())` 先判断配置开关，未启用的维度连 tryAcquire 都不会调。
+
+---
+
+### 一句话总结
+
+这是**纯同步串行 + 三重重短路**的实现，user → ip → api 顺序逐个调用 Redis Lua，任一命中即返回，后续维度不再检查，Retry-After 取第一个命中维度的 Lua 返回值。没有并行、没有 Reactive、没有回滚。

@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### [Unreleased]
 
+#### Security
+
+- **[高风险] SignVerifyFilter 补齐时间窗 + nonce 防重放链路**：之前 Filter 绕过 `SignVerifier.verify()` 只做手写签名比对，时间戳过期请求和重放请求均可通过；现在委托 `SignVerifier.verifyWithBodyHash()`，完整校验链：必填头 → ±300s 时间窗 → Redis SET NX nonce 防重放 → HMAC-SHA256 恒定时间比对
+- **BCrypt cost 提升**：`AuthController` 密码编码 cost 从默认 10 调到 12（约 4× 计算成本），抗暴力破解能力增强
+- **密钥 hardening：移除 application.yml 默认 fallback**：`jwt.secret` 不再兜底 `change-me-to-...`，`sign.app-secret` 不再兜底 `demo-app-secret-...`；未配置环境变量则 Spring 启动失败
+- **密钥 hardening：启动时 @PostConstruct 自检**：`JwtProperties.validate()` 强制 secret 非空 + ≥ 32 字节（256 bit）；新增 `SignProperties.validate()` 强制 appSecret 非空 + ≥ 16 字节；任何不满足直接抛 `IllegalStateException` 拒绝启动
+- **docker-compose.yml 同步移除 fallback**：Gateway 容器 `environment` 中 `JWT_SECRET` / `SIGN_APP_SECRET` 不再接受占位默认值，必须通过 `.env` 或宿主环境变量显式传入
+
+#### Added
+
+- `SignVerifier.verifyWithBodyHash(method, path, bodyHash, ...)` 重载：主校验入口，接收调用方已算好的 bodyHash（如网关从 `X-Body-Hash` 头读取）；原有 `verify(...)` 委托给它
+- `SignVerifyTest.FilterIntegration` 内嵌类（6 个测试）：覆盖 Filter 层集成路径——合法签名放行、缺头阻断、过期 timestamp 阻断、sign-required=false 旁路、白名单路径旁路、重放攻击阻断
+
+#### Changed
+
+- `SignVerifyFilter` 内部私有方法 `constantTimeEquals` 不再使用（已迁到 `SignVerifier`），删除避免误导
+
 ### [1.0.0] - 2026-11-09
 
 #### Added

@@ -1,0 +1,137 @@
+全部源码已读完，下面逐项回答。
+
+问题 1：Filter 的 order 是多少？为什么是这个值？
+① 结论：-40，所有 GlobalFilter 中最晚执行、紧邻下游转发。
+② 代码依据
+文件：SensitiveHeaderFilter.java
+字段 private static final int ORDER = -40;（第 39 行）
+方法 getOrder()（第 115–118 行）直接 return ORDER;
+类注释（第 32 行）明确写 <p>order = -40（过滤器链最后，紧邻转发）</p>
+为什么是 -40： 结合仓库全部 6 个 GlobalFilter 的 order 排序（order 值越小越先执行）：
+它必须排在最末，因为它的职责是**"最后做一次 header 净化"——AuthGlobalFilter（-90）注入的可信头，经过 Rbac/RateLimit/Sign 等 filter 的 mutate 链之后，会和客户端原始请求里伪造的同名头同时出现在 headers map 里（注释第 24–26 行描述了这个 Spring Cloud Gateway 的行为）。-40 是最靠近转发的位置，确保它 strip 的时候是全量 headers**（伪造的 + 之前 filter 注入的可信值都在里面），然后重新注入唯一可信版本。
+
+问题 2：读写了哪些 exchange attribute？读写了哪些请求头 / 响应头？
+① 结论：exchange attribute 只读不写。请求头先遍历检测再删除后重新注入。响应头完全不碰。
+② 代码依据
+exchange attribute 读写（全部是读，本 filter 不写任何 attribute）：
+请求头（读 + 删 + 写全流程，但都通过 builder.mutate 链式完成）：
+完全不操作的头： X-Token-Type（在 EXACT_MATCH 中被删除，但从未被重新注入——strip 列表和注入列表不对称）、X-Internal-*（只 strip 不注入）、X-Forwarded-User（只 strip 不注入）、Authorization、任何其他业务头。
+响应头：代码中未体现。本 filter 不碰 exchange.getResponse()，也不写响应体。
+
+问题 3：调用了哪些外部依赖？分别调了什么方法？
+① 结论： 完全没有外部依赖——无 Redis、无 MySQL、无任何 Service、无任何构造注入参数。纯内存 + Spring WebFlux builder 操作。
+② 代码依据
+构造函数（第 51–53 行之前其实没写出来，看 import 列表和类体）：类体内没有任何字段，也没有 @Autowired。对比其他 filter 都有 private final XxxService xxx; + 构造注入，SensitiveHeaderFilter 没有——只有三个 static final 常量（EXACT_MATCH 集合、INTERNAL_PREFIX、ORDER）。
+方法体内用到的外部类型：
+Redis / MySQL / 其他 Service：代码中未体现。 整个 filter 是零依赖组件。
+
+问题 4：异常路径怎么处理？抛异常还是直接写 response？写 response 时 status 和 body 怎么设？
+① 结论： 没有异常处理，不抛异常，不写 response。 所有内存操作不会抛异常，若真出现 NPE（比如 claim 取不出来但 userId 非 null）会直接冒泡到 Gateway 框架。本 filter 也没有任何拒绝路径，总是放行。
+② 代码依据
+对比前四个 filter，它们都有 try { ... } catch (...) { return writeXXX(...) } 或条件分支拒绝 + 写 response。而 SensitiveHeaderFilter：
+没有 try/catch：整段 filter 方法（第 55–113 行）从第 55 行到结尾只有一个顺序流程：存值 → strip → 注入 → chain.filter，全程无异常捕获
+没有写 response 的方法：类内没有 writeUnauthorized / writeForbidden / writeThrottled 等方法，也没有 ObjectMapper 字段
+没有拒绝分支：不像 RbacAuthFilter 有 !rbacChecker.hasAnyRole 就 return writeForbidden、RateLimitFilter 有 check.throttled() 就 return writeThrottled，SensitiveHeaderFilter 没有条件分支拒绝——无论 header 状态如何都 return chain.filter(mutatedExchange)（第 112 行）
+唯一理论上的异常点：
+((io.jsonwebtoken.Claims) exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS))
+        .get(JwtConstants.CLAIM_USERNAME, String.class)
+如果 ATTR_CLAIMS 不是 Claims 实例但非 null，会 ClassCastException；但 AuthGlobalFilter 写进去的一定是 Claims，正常情况下不会触发。真触发了也是 Gateway 全局错误处理兜底，不是本 filter 处理。
+
+问题 5：先 strip 还是先注入？strip 了哪些？注入用的什么 key？会不会把自己注入的也 strip 掉？贴代码顺序。
+5-1 代码顺序贴出来
+// ===== Step 0: 先把可信头的值从 exchange.attributes 存到局部变量 =====
+//    时间点：此时还没 strip，原始 headers 里可能已有伪造值
+String userId   = exchange.getAttribute(AuthGlobalFilter.ATTR_USER_ID);          // 第 60 行
+String username = ... claims.get(JwtConstants.CLAIM_USERNAME, String.class) ... // 第 61–64 行
+String rolesStr = ... claims.get(JwtConstants.CLAIM_ROLES, List.class) ...      // 第 65–77 行
+String traceId  = exchange.getAttribute(TraceIdFilter.ATTR_TRACE_ID);           // 第 78 行
+
+// ===== Step 1: 遍历原始 headers，全部 strip =====
+for (String header : original.getHeaders().keySet()) {         // 第 81 行
+    boolean remove = false;
+    for (String exact : EXACT_MATCH) {                         // 第 83 行
+        if (exact.equalsIgnoreCase(header)) { remove = true; break; }  // 第 84 行
+    }
+    if (!remove && header.regionMatches(true, 0, "X-Internal-", 0, 12))  // 第 89 行
+        remove = true;
+    if (remove) builder.headers(h -> h.remove(header));         // 第 93 行
+}
+
+// ===== Step 2: 用刚存好的可信值重新注入 =====
+if (userId != null) {                                           // 第 99 行
+    builder.header("X-User-Id",    userId);
+    builder.header("X-Username",  username);
+    builder.header("X-Roles",     rolesStr);
+}
+if (traceId != null) {                                          // 第 105 行
+    builder.header("X-Trace-Id", traceId);
+}
+5-2 顺序结论
+Step 0 存值 → Step 1 strip → Step 2 注入。 自己注入的不会被自己 strip 掉，因为时间顺序上 strip 先执行完毕，注入发生在 builder 已经把要删的都删完之后。
+5-3 strip 了哪些 header 名
+精确匹配（EXACT_MATCH，第 42–49 行）：
+前缀匹配（INTERNAL_PREFIX = "X-Internal-"，第 52 行）：
+所有以 X-Internal- 开头的头（大小写不敏感，regionMatches(true, ...)）
+5-4 注入用的 key
+5-5 strip 列表和注入列表不对称的问题
+关键不对称：X-Token-Type 在 EXACT_MATCH 里被 strip，但 SensitiveHeaderFilter 从未从 exchange attributes 取值、也从不注入它。AuthGlobalFilter（-90 order）第 104 行写的 .header(JwtConstants.HEADER_TOKEN_TYPE, JwtConstants.TYPE_ACCESS) 会在 -40 位置被 strip，下游永远拿不到 Token 类型标识。
+
+问题 6：有没有单元测试？测试类路径？测了哪些 case？
+① 结论：没有。
+② 代码依据
+src/test/java/com/example/gateway/ 下只有四个测试类（RateLimiterTest / SignVerifyTest / TokenBlacklistTest / JwtServiceTest），没有 SensitiveHeaderFilterTest。代码中未体现。
+未覆盖的 case（对照本 filter 的职责）：
+伪造头 + 可信头同时存在时，是否全部被 strip 后只留可信值
+EXACT_MATCH 六个头是否全被 strip
+X-Internal-* 前缀匹配（大小写不敏感）是否正常 strip
+Step 0 存值时机：strip 之前从 attributes 取而不是从原始 headers 取，这条关键安全逻辑无验证
+白名单路径（userId=null）时，X-User-Id/X-Username/X-Roles 不会被重新注入（但 strip 仍然发生）
+X-Token-Type 被 strip 后永不重新注入的不对称问题（如果加测试会直接暴露这个 bug）
+regionMatches(true, ...) 和 equalsIgnoreCase 的大小写不敏感验证
+TraceId 独立于 userId 注入（白名单路径也注入 traceId）
+
+代码与 README 描述不一致的地方
+未发现。（按要求"只读代码、不读 README"，本段落基于源码内部自洽性判断——类注释声明的"移除伪造头 + 重新注入可信版本"、执行顺序、EXACT_MATCH + X-Internal-* 前缀的清理范围，全部在实现中可对应。不过源码自身有一个值得标记的内部不对称：strip 列表包含 X-Token-Type，但 SensitiveHeaderFilter 从未注入它，AuthGlobalFilter 之前注入的 "access" 值会被静默丢弃。这不属于 README 描述不符范畴，但如果 README 声称下游能拿到 Token 类型，那就不一致了——只是按约束不读 README，无法确认。）
+
+Filter | order | 职责
+TraceIdFilter | -100 | 入口最前，写 traceId
+AuthGlobalFilter | -90 | JWT 认证，写 claims + 可信头
+RbacAuthFilter | -70 | 角色校验
+RateLimitFilter | -60 | 限流
+SignVerifyFilter | -50 | 签名校验
+SensitiveHeaderFilter | -40 | 最后一站：清理所有敏感头再重新注入唯一可信值
+attribute key | 来源常量 | 代码位置 | 用途
+gatewayUserId | AuthGlobalFilter.ATTR_USER_ID | 第 60 行 | 取值用于后续注入 X-User-Id
+gatewayJwtClaims | AuthGlobalFilter.ATTR_CLAIMS | 第 61–68 行 | 取 username 和 roles claim，用于后续注入
+gatewayTraceId | TraceIdFilter.ATTR_TRACE_ID | 第 78 行 | 取值用于后续注入 X-Trace-Id
+操作 | Header | 代码位置
+遍历检查 | 原始请求的所有 header | 第 81 行 original.getHeaders().keySet()
+删除 | EXACT_MATCH 集合内 6 个头 + X-Internal-* 前缀所有头 | 第 93 行 builder.headers(h -> h.remove(header))
+重新注入（仅在 userId != null 时） | X-User-Id、X-Username、X-Roles | 第 99–103 行
+重新注入（仅在 traceId != null 时） | X-Trace-Id | 第 105–106 行
+类型 | 调用方式 | 位置 | 性质
+AuthGlobalFilter.ATTR_* | 读常量 | 第 60、61、65 行 | 常量引用，无方法调用
+TraceIdFilter.ATTR_TRACE_ID | 读常量 | 第 78 行 | 常量引用
+JwtConstants.HEADER_* | 读常量 | 第 42–47、100、101、102、106 行 | 常量引用
+io.jsonwebtoken.Claims | 类型转换 + .get(String, Class) | 第 62–63、66–67 行 | 从 exchange 里取已存在对象做内存操作，不触发 JWT 解析
+builder.headers(h -> h.remove(header)) | builder lambda | 第 93 行 | Spring Cloud Gateway 内置 API
+常量 | 实际值
+JwtConstants.HEADER_USER_ID | X-User-Id
+JwtConstants.HEADER_USERNAME | X-Username
+JwtConstants.HEADER_ROLES | X-Roles
+JwtConstants.HEADER_TOKEN_TYPE | X-Token-Type
+JwtConstants.HEADER_TRACE_ID | X-Trace-Id
+硬编码字符串 | X-Forwarded-User
+注入 key | 值来源 | 条件
+X-User-Id | AuthGlobalFilter.ATTR_USER_ID | userId != null
+X-Username | AuthGlobalFilter.ATTR_CLAIMS → username claim | userId != null && username != null
+X-Roles | AuthGlobalFilter.ATTR_CLAIMS → roles claim（List 拼逗号） | userId != null && rolesStr != null
+X-Trace-Id | TraceIdFilter.ATTR_TRACE_ID | traceId != null
+Header | 在 EXACT_MATCH 被 strip？ | 被重新注入？ | 后果
+X-User-Id | ✅ | ✅ | 可信值
+X-Username | ✅ | ✅ | 可信值
+X-Roles | ✅ | ✅ | 可信值
+X-Token-Type | ✅ | ❌ | AuthGlobalFilter 注入了 "access"，被 strip 掉后再也不会被注入。下游永远拿不到 X-Token-Type。
+X-Trace-Id | ✅ | ✅ | 可信值
+X-Forwarded-User | ✅ | ❌ | 正确，这是防伪造的保护头
+X-Internal-* | ✅ | ❌ | 正确，这些是内部头，不允许客户端也不允许 Gateway 透传

@@ -1,0 +1,110 @@
+以下是逐条回答：
+
+1. remove 和 set 的先后顺序 + 完整方法体
+先 remove，再 set。但 remove 之前先把可信值从 exchange.attributes 取出来存到局部变量里（注释标记为步骤 0）。
+filter() 方法体（SensitiveHeaderFilter.java:54-113）：
+@Override
+public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+    ServerHttpRequest original = exchange.getRequest();
+    ServerHttpRequest.Builder builder = original.mutate();
+
+    // 0) 在移除之前，先把"可信头"的值存下来（从 JWT 解析结果 / attributes 取）
+    String userId = exchange.getAttribute(AuthGlobalFilter.ATTR_USER_ID);
+    String username = exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS) != null
+            ? ((io.jsonwebtoken.Claims) exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS))
+                    .get(JwtConstants.CLAIM_USERNAME, String.class)
+            : null;
+    Object rolesObj = exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS) != null
+            ? ((io.jsonwebtoken.Claims) exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS))
+                    .get(JwtConstants.CLAIM_ROLES, java.util.List.class)
+            : null;
+    String rolesStr = null;
+    if (rolesObj instanceof java.util.List<?> list) {
+        StringBuilder sb = new StringBuilder();
+        for (Object item : list) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(item);
+        }
+        rolesStr = sb.toString();
+    }
+    String traceId = exchange.getAttribute(TraceIdFilter.ATTR_TRACE_ID);
+
+    // 1) 先把所有敏感头从 headers map 中移除（无论来源）
+    for (String header : original.getHeaders().keySet()) {
+        boolean remove = false;
+        for (String exact : EXACT_MATCH) {
+            if (exact.equalsIgnoreCase(header)) {
+                remove = true;
+                break;
+            }
+        }
+        if (!remove && header.regionMatches(true, 0, INTERNAL_PREFIX, 0, INTERNAL_PREFIX.length())) {
+            remove = true;
+        }
+        if (remove) {
+            builder.headers(h -> h.remove(header));
+            log.debug("[sensitive] removed header={}", header);
+        }
+    }
+
+    // 2) 重新注入可信头（只有在已认证时才注入）
+    if (userId != null) {
+        builder.header(JwtConstants.HEADER_USER_ID, userId);
+        if (username != null) builder.header(JwtConstants.HEADER_USERNAME, username);
+        if (rolesStr != null) builder.header(JwtConstants.HEADER_ROLES, rolesStr);
+        log.debug("[sensitive] re-injected trusted headers userId={}", userId);
+    }
+    if (traceId != null) {
+        builder.header(JwtConstants.HEADER_TRACE_ID, traceId);
+    }
+
+    ServerHttpRequest mutated = builder.build();
+    ServerWebExchange mutatedExchange = exchange.mutate().request(mutated).build();
+
+    return chain.filter(mutatedExchange);
+}
+
+2. 被 remove 的 header 名单是硬编码还是配置？全部列出
+硬编码（static final Set<String> EXACT_MATCH + 一个前缀常量 INTERNAL_PREFIX），代码中没有 ConfigurationProperties 绑定。
+完整名单（SensitiveHeaderFilter.java:42-52）：
+匹配逻辑是大小写不敏感的（equalsIgnoreCase 和 regionMatches(true, ...)）。
+
+3. 网关注入的可信 header 用的什么 key？和 strip 名单有交集吗？
+AuthGlobalFilter 注入的 header（AuthGlobalFilter.java:100-104）：
+和 strip 名单有交集，且是完全重合：X-User-Id、X-Username、X-Roles、X-Token-Type 四个全部在 EXACT_MATCH 里。
+TraceIdFilter 注入的 X-Trace-Id 也在 EXACT_MATCH 里，同样被 strip。
+会不会被清掉？会，但随后又被重新注入。 这正是 SensitiveHeaderFilter 的设计意图（类注释里写得很清楚）：
+步骤 0：先从 exchange.attributes 把可信值抄出来到局部变量
+步骤 1：统一 remove（无论来源，连同 Auth 注入的也一起删掉）
+步骤 2：从局部变量重新 set 一份唯一可信版本
+所以 Auth 注入的头不会丢失，但会被"清洗掉伪造值后重新注入"——这是防客户端伪造的关键步骤。
+注意一个细节：Auth 注入了 X-Token-Type，但 SensitiveHeaderFilter 的步骤 2 并没有重新注入 X-Token-Type（看第 98-107 行，只 re-inject 了 userId、username、roles、traceId）。所以经过 SensitiveHeaderFilter 之后，下游不会再收到 X-Token-Type 头——这可能是个遗漏，也可能是有意为之（下游不需要知道 token type）。代码中未体现注释说明。
+
+4. order=-40 在 Auth(-90) 之后，Auth 注入的头会不会被它清掉？
+执行顺序（Spring Cloud Gateway GlobalFilter 按 order 升序执行，值越小越先跑）：
+结论：
+Auth 注入的头确实会被 SensitiveHeaderFilter 的步骤 1 清掉
+但步骤 2 会重新注入（X-Token-Type 除外，见上一条）
+中间经过 RateLimitFilter 时，Auth 注入的 header 还在（因为 Sensitive 在 RateLimit 之后才执行），所以限流读取的是正确的可信 userId
+代码依据在 SensitiveHeaderFilter 类注释（第 21-30 行）有明确说明这个设计思路。
+
+一句话总结
+SensitiveHeaderFilter 是典型的**"先剥后补"防伪造设计**：硬编码名单先 remove 所有敏感头（不管是客户端伪造还是 Auth 注入的），再从 exchange.attributes 重新注入可信值。执行顺序上 Auth(-90) → RateLimit(-60) → Sensitive(-40)，限流时头还在，转发前完成清洗。唯一值得注意的是 Auth 注入的 X-Token-Type 在 re-inject 环节被漏掉了，下游收不到这个头。
+
+类别 | header key | 来源常量
+精确匹配 | X-User-Id | JwtConstants.HEADER_USER_ID
+精确匹配 | X-Username | JwtConstants.HEADER_USERNAME
+精确匹配 | X-Roles | JwtConstants.HEADER_ROLES
+精确匹配 | X-Token-Type | JwtConstants.HEADER_TOKEN_TYPE
+精确匹配 | X-Trace-Id | JwtConstants.HEADER_TRACE_ID
+精确匹配 | X-Forwarded-User | 字符串字面量
+前缀匹配 | X-Internal-*（所有以此前缀开头的 header） | INTERNAL_PREFIX = "X-Internal-"
+注入的 header key | 值来源
+X-User-Id | claims.getSubject()
+X-Username | claims.get("username")
+X-Roles | claims.get("roles")，join 成逗号串
+X-Token-Type | 硬编码 "access"
+Filter | order | 做的事
+AuthGlobalFilter | -90 | 解析 JWT → 注入 headers + 写 exchange.attributes
+RateLimitFilter | -60 | 读 X-User-Id header（Auth 刚注入的）做限流
+SensitiveHeaderFilter | -40 | 步骤0从 attributes 取值 → 步骤1 remove 所有敏感头（包括 Auth 注入的） → 步骤2 重新注入

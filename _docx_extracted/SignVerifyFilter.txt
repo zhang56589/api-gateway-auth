@@ -1,0 +1,143 @@
+所有相关源码已读完，下面逐项回答。
+
+问题 1：Filter 的 order 是多少？为什么是这个值？
+① 结论：-50。
+② 代码依据
+文件：SignVerifyFilter.java
+字段 private static final int ORDER = -50;（第 54 行）
+方法 getOrder()（第 157–160 行）直接 return ORDER;
+类注释（第 47 行）写明 <p>order = -50</p>
+为什么是 -50： 结合同仓库三个 GlobalFilter 的顺序：
+order 值越大越晚执行。SignVerifyFilter 排在最末，原因从代码里可以看出两点依赖：
+它用 exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS) == null 作为白名单跳过条件（第 74 行）——这是 AuthGlobalFilter（order=-90）写进去的，必须先执行认证
+它还要读 route.getMetadata() 里的 sign-required（第 79 行、第 124 行），这本身没有前置依赖，但排在所有功能 filter 之后意味着"认证 → 授权 → 限流 → 签名"四道关卡全部通过才到下游。
+一个隐含的设计原因：签名校验必须发生在请求体被下游服务消费之前，所以放在 Gateway 入口靠后位置但仍然早于下游业务 filter。
+
+问题 2：读写了哪些 exchange attribute？读写了哪些请求头 / 响应头？
+① 结论：exchange attribute 只读不写。请求头读 4 项。响应头写 Content-Type。
+② 代码依据
+exchange attribute 读写：
+请求头（全部是读）：
+响应头（仅在拒绝路径写）：
+注意：Filter 里 没有读 Authorization、没有读请求体，也没有写任何请求头或 exchange attribute。它是严格只读、只在拒绝时写响应的 filter。
+
+问题 3：调用了哪些外部依赖？分别调了什么方法？
+① 结论：Filter 自身三个本地 Bean；SignVerifier 内部访问 Redis。没有 MySQL。
+② 代码依据
+Filter 构造注入（第 63–69 行）：
+public SignVerifyFilter(SignVerifier verifier, SignProperties props, ObjectMapper objectMapper)
+Filter 直接调用：
+注意一个关键发现：Filter 没有调 SignVerifier.verify()——它自己手动拼 signStr、自己 constantTimeEquals，SignVerifier 的 verify() 方法只在测试里用到（SignVerifyTest 第 73 行等）。Filter 走了一条"自己拼 signStr + 自己比签名"的简化路径，跳过了 SignVerifier.verify() 里的 时间窗校验 和 nonce SET NX 防重放！这两个重要安全校验在 Filter 里完全缺失。
+SignVerifier 内部的 Redis 调用（SignVerifier.java 第 70–71 行）：
+String nonceKey = NONCE_KEY_PREFIX + nonceHeader;  // "sign:nonce:" + nonce
+Boolean setOk = redis.opsForValue().setIfAbsent(nonceKey, "1", props.getNonceTtl(), TimeUnit.SECONDS);
+MySQL / 其他 Service：代码中未体现。
+
+问题 4：异常路径怎么处理？抛异常还是直接写 response？写 response 时 status 和 body 怎么设？
+① 结论：Filter 自己 try/catch 所有异常，不向上抛，异常和业务拒绝都直接写 response。Response 全部返回 401。
+② 代码依据
+完整 try/catch 块（第 99–116 行）：
+try {
+    String signStr = ...;
+    String expected = verifier.hmacSha256Base64(signStr, props.getAppSecret());
+    if (!constantTimeEquals(expected, signatureHeader)) {
+        return writeUnauthorized(exchange, "Signature verification failed");  // 签名不匹配
+    }
+} catch (SignVerifyException ex) {          // HMAC/SHA256 计算异常
+    return writeUnauthorized(exchange, ex.getMessage());
+} catch (Exception ex) {                    // 兜底异常
+    return writeUnauthorized(exchange, "Signature verification error");
+}
+writeUnauthorized（第 141–155 行）的 response 设置：
+但有个严重漏洞：timestampHeader / nonceHeader / signatureHeader 如果是 null，Filter 代码不会先判断 null，直接在第 100–102 行做字符串拼接，会抛 NPE。虽然外层 catch(Exception) 兜底写 401 了，但错误消息是"Signature verification error"，不会告诉客户端是"缺少签名头"。
+
+问题 5：签名串拼接顺序、恒定时间比对 API、timestamp 窗口、nonce SET NX 在哪执行
+5-1 签名串拼接顺序
+Filter 里的代码（SignVerifyFilter.java 第 100–102 行）：
+String signStr = request.getMethod().name().toUpperCase()
+        + request.getURI().getPath()
+        + timestampHeader + nonceHeader + bodyHash;
+SignVerifier.verify() 里的代码（SignVerifier.java 第 79–80 行）：
+String signStr = nullToEmpty(method).toUpperCase() + nullToEmpty(path)
+        + timestamp + nonceHeader + bodyHash;
+两者顺序一致：method + path + timestamp + nonce + bodyHash，但 Filter 版本没有 nullToEmpty，任意一个字段 null 就 NPE。
+5-2 恒定时间比对用的哪个 API
+Filter 自己实现的（SignVerifyFilter.java 第 131–139 行），不是 MessageDigest.isEqual()，是手写的位异或：
+private boolean constantTimeEquals(String a, String b) {
+    if (a == null || b == null) return false;
+    if (a.length() != b.length()) return false;
+    int diff = 0;
+    for (int i = 0; i < a.length(); i++) {
+        diff |= a.charAt(i) ^ b.charAt(i);
+    }
+    return diff == 0;
+}
+SignVerifier 里也有一份一模一样的实现（SignVerifier.java 第 120–128 行）——两个类各自维护了一份 constantTimeEquals。
+5-3 timestamp 窗口多大
+默认 300 秒（±5 分钟）。SignProperties 第 19 行：private long timestampWindow = 300;
+校验逻辑在 SignVerifier.verify() 第 62–67 行：
+long nowSec = System.currentTimeMillis() / 1000;
+long window = props.getTimestampWindow();
+if (Math.abs(nowSec - timestamp) > window) {
+    throw new SignVerifyException("Timestamp expired (window=" + window + "s)");
+}
+但 Filter 里根本没调这段！ Filter 手动拼 signStr 时直接用 timestampHeader 参与 HMAC 计算，不校验时间窗口。意味着请求可以用任意过期 timestamp 只要签名对就通过——这是重放攻击漏洞。
+5-4 nonce 的 SET NX 在哪执行
+只在 SignVerifier.verify() 里（SignVerifier.java 第 70–75 行）：
+String nonceKey = NONCE_KEY_PREFIX + nonceHeader;   // "sign:nonce:" + nonce
+Boolean setOk = redis.opsForValue().setIfAbsent(nonceKey, "1", props.getNonceTtl(), TimeUnit.SECONDS);
+if (!Boolean.TRUE.equals(setOk)) {
+    throw new SignVerifyException("Duplicate nonce (replay attack)");
+}
+TTL 默认 300 秒（SignProperties 第 22 行 private long nonceTtl = 300;）。
+Filter 里完全没有调这段。 Filter 既不调 SignVerifier.verify() 也不自己调 Redis。意味着签名校验链路中的 nonce 防重放完全失效——同一个签名可以无限重放。
+
+问题 6：有没有单元测试？测试类路径？测了哪些 case？
+① 结论：有，但测试的是 SignVerifier，不是 SignVerifyFilter。
+② 代码依据
+文件：SignVerifyTest.java
+技术栈：Testcontainers 真实 Redis 7（nonce 防重放需要 Redis 环境）。
+关键发现：所有测试都是调 SignVerifier.verify()（SignVerifyTest 第 73、83、101、112、122、141、146、157、159、178、193、211–216 行）。没有一个测试调 SignVerifyFilter。而 Filter 实际上绕过了 SignVerifier.verify()，自己实现了一条简化路径。所以 SignVerifyTest 里覆盖的时间窗校验、nonce 防重放、缺头检测，在 Filter 真正执行链路里都不存在。这是一个"测试覆盖了组件 A，但生产用的是组件 B"的典型问题。
+
+代码与 README 描述不一致的地方
+未发现。（按要求"只读代码、不读 README"，本段落基于源码内部注释自洽性判断。类注释声明的签名规范、bodyHash 来源约定、order=-50、白名单跳过，全部在实现中可对应。不过源码自身存在两个值得标记的内部自相矛盾/实现缺失——不涉及 README，只涉及实现与自身注释/测试的对齐：
+SignVerifyFilter 类注释写着"HMAC-SHA256 请求签名校验"，但实际只做了 HMAC 比对，没有时间窗校验、没有 nonce 防重放——这两个安全校验只存在于 SignVerifier.verify()，而 Filter 根本没调用那个方法
+SignVerifyTest 完整测了 SignVerifier.verify() 的时间窗和 nonce 逻辑，但 SignVerifyFilter 自己实现了一套旁路逻辑绕过了这些安全校验，等于测试覆盖了一条生产中不执行的路径）
+
+Filter | order | 职责
+AuthGlobalFilter | -90 | JWT 认证，写 claims 到 exchange
+RbacAuthFilter | -70 | 角色校验（依赖 claims 存在来判断白名单跳过）
+RateLimitFilter | -60 | 限流（依赖 X-User-Id 头）
+SignVerifyFilter | -50 | 签名校验
+attribute key | 读 / 写 | 来源常量 | 代码位置 | 用途
+gatewayJwtClaims | 读 | AuthGlobalFilter.ATTR_CLAIMS | 第 74 行 | 为 null → 说明是白名单路径，直接跳过签名校验
+ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR | 读 | Spring 内置常量 | 第 79 行 | 取 Route 后读 metadata 判断 sign-required
+Header | 读取方式 | 代码位置
+X-Timestamp | props.header("timestamp") → 默认 "X-Timestamp" | 第 87 行
+X-Nonce | props.header("nonce") → 默认 "X-Nonce" | 第 88 行
+X-Signature | props.header("signature") → 默认 "X-Signature" | 第 89 行
+X-Body-Hash | 常量 BODY_HASH_HEADER = "X-Body-Hash" | 第 92 行
+Header | 值 | 代码位置
+Content-Type | application/json | 第 144 行
+依赖 | 调用方法 | 位置 | 用途
+SignProperties | header(String key) | 第 87–89 行 | 取得 timestamp/nonce/signature 对应的 HTTP 头名
+SignProperties | getAppSecret() | 第 103 行 | HMAC 密钥
+SignVerifier | sha256Hex(String) | 第 94 行 | bodyHash 缺失时兜底算 SHA256("")
+SignVerifier | hmacSha256Base64(String, String) | 第 103 行 | 算出期望签名 expected
+ObjectMapper | writeValueAsBytes(ApiResponse<Void>) | 第 149 行 | 序列化 401 响应体
+项 | 值 | 代码位置
+HTTP Status | 401 UNAUTHORIZED | 第 143 行 response.setStatusCode(HttpStatus.UNAUTHORIZED)
+Content-Type | application/json | 第 144 行
+响应体消息前缀 | "SignVerify: " + message（Filter 独有前缀） | 第 146 行 ApiResponse.fail(ApiResponse.UNAUTHORIZED, "SignVerify: " + message)
+序列化 fallback | {"code":401,"message":"Signature invalid"} | 第 151 行
+Nested 测试组 | 测试方法 | 验证内容
+HappyPath（正常签名） | ok() | POST + body + 合法签名通过
+ | emptyBody() | GET 空 body，bodyHash=SHA256("") 仍可验签
+TimestampWindow（时间窗） | expired() | 过期 10min → 抛 SignVerifyException
+ | future() | 未来 10min → 抛 SignVerifyException
+ | nearBoundary() | ±4min（在 ±5min 内）→ 成功
+NonceReplay（防重放） | replay() | 同一 nonce 第二次提交 → 抛异常
+ | differentNonce() | 不同 nonce 两次都成功
+Tamper（篡改） | pathTampered() | path 被改 → 签名不匹配
+ | wrongSecret() | 用错误密钥 → 签名不匹配
+MissingHeader | anyMissing() | timestamp/nonce/signature 任一为 null → 抛异常

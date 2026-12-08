@@ -1,0 +1,72 @@
+源码已全部读完，下面逐项回答。
+
+问题 1：Filter 的 order 是多少？为什么是这个值？
+① 结论：-70。
+② 代码依据
+文件：RbacAuthFilter.java
+类字段 private static final int ORDER = -70;（第 42 行）
+方法 getOrder()（第 129–132 行）直接 return ORDER;
+注释（第 35 行）写明 <p>order = -70</p>
+为什么是 -70： 从同仓库的 AuthGlobalFilter.java 可知它的 order 是 -90（第 46 行），且 AuthGlobalFilter 在其注释（第 33 行）明确说"前置依赖：AuthGlobalFilter（已解析 JWT 并写入 X-Roles 头）"。Spring Cloud Gateway 里 order 值越小越先执行，所以 RbacAuthFilter 放在 -70，比 -90 大（即执行晚于 AuthGlobalFilter），确保 JWT 先解析好、X-Roles 头先写好，再做 RBAC 权限校验。
+
+问题 2：读写了哪些 exchange attribute？读写了哪些请求头 / 响应头？
+① 结论：见下表。
+② 代码依据
+exchange attribute 读写情况（全部是读，本 filter 不写 attribute）：
+请求头读写（全部是读）：
+响应头（全部是写）：
+请求体：不读。响应体只在 403 拒绝路径写入 JSON。
+
+问题 3：调用了哪些外部依赖？分别调了什么方法？
+① 结论：无 Redis / MySQL / MQ 等远程依赖。仅依赖两个本地 Bean：RbacChecker 和 ObjectMapper。
+② 代码依据
+构造注入（第 51–54 行）：
+public RbacAuthFilter(RbacChecker rbacChecker, ObjectMapper objectMapper)
+调用点：
+③ Redis / MySQL / 其他 Service 调用：代码中未体现。
+补充：RbacChecker 本身（RbacChecker.java）里也只有纯内存 HashSet + 字符串 split，不访问任何外部存储。roles 来源方面，RbacAuthFilter 只读 X-Roles 请求头，而 X-Roles 是由上游 AuthGlobalFilter 从 JWT claims 里解出来写进请求头的（见 AuthGlobalFilter 第 98 行 claims.get(JwtConstants.CLAIM_ROLES, List.class)、第 103 行 .header(JwtConstants.HEADER_ROLES, ...)），所以 RbacAuthFilter 自己不查库、不解 token。
+
+问题 4：异常路径怎么处理？抛异常还是直接写 response？写 response 时 status 和 body 怎么设？
+① 结论：本 filter 不抛异常，所有拒绝路径都直接写 response。
+② 代码依据
+拒绝只有一条路径：权限不足 !rbacChecker.hasAnyRole(...)（第 86–90 行）→ 调 writeForbidden(exchange, msg)。
+writeForbidden（第 113–127 行）的行为：
+本 filter 自己没有 try/catch 包裹 parseRequiredRoles / rbacChecker 调用，如果 RbacChecker 抛 unchecked 异常（理论上不会，它只做内存计算），会直接冒泡到 Gateway 框架层，由 Gateway 默认错误处理接管。这条路径在本类里没有显式处理代码。
+
+问题 5：required-roles 从哪读？OR 还是 AND？白名单接口怎么跳过？roles 是从 token 解还是查库？
+
+问题 6：有没有单元测试？测试类路径？测了哪些 case？
+① 结论：没有。
+② 代码依据
+src/test/java/com/example/gateway/ 下只有四个测试类：
+没有 RbacAuthFilterTest、没有 RbacCheckerTest（虽然 RbacChecker 也没测）。代码中未体现 RbacAuthFilter 或 RbacChecker 的单元测试。
+
+代码与 README 描述不一致的地方
+未发现。（按要求"只读代码、不读 README"，本段落基于源码内部注释与实现的自洽性判断——源码注释声明的职责、order、前置依赖、OR 语义、白名单跳过逻辑，全部能在实现中找到对应，无自相矛盾。）
+
+attribute key | 读 / 写 | 来源常量 | 代码位置
+gatewayJwtClaims | 读 | AuthGlobalFilter.ATTR_CLAIMS | 第 59 行 exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS) — 为 null 直接放行
+ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR | 读 | Spring 内置常量 | 第 64 行 exchange.getAttribute(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR) — 取 Route 后再读 metadata
+Header | 读 / 写 | 代码位置
+X-Roles | 读 | 第 82 行 exchange.getRequest().getHeaders().getFirst("X-Roles")
+Header | 写 | 代码位置
+Content-Type: application/json | 写 | 第 116 行 response.getHeaders().setContentType(MediaType.APPLICATION_JSON)
+依赖 | 调用方法 | 位置 | 用途
+RbacChecker | parseRoles(String rolesHeaderValue) | 第 83 行 | 把请求头 X-Roles 的逗号分隔值拆成 List<String>
+RbacChecker | hasAnyRole(List<String> userRoles, List<String> requiredRoles) | 第 86 行 | 判断 userRoles 是否与 requiredRoles 有交集（OR 语义）
+ObjectMapper | writeValueAsBytes(ApiResponse<Void>) | 第 121 行 | 序列化 403 响应体
+项 | 值 | 代码位置
+HTTP Status | 403 FORBIDDEN | 第 115 行 response.setStatusCode(HttpStatus.FORBIDDEN)
+Content-Type | application/json | 第 116 行
+响应体 | ApiResponse.fail(ApiResponse.FORBIDDEN, message) 经 objectMapper 序列化为 JSON | 第 118–121 行
+序列化 fallback | 若 JsonProcessingException，回退写死的 {"code":403,"message":"Forbidden"} | 第 122–123 行
+子问题 | 结论 | 代码依据
+required-roles 从哪读 | 从命中 Route 的 metadata 里读，key 固定字符串 "required-roles"（常量 META_REQUIRED_ROLES） | 第 64 行取 Route，第 69 行 route.getMetadata()，第 70 行 metadata.containsKey(META_REQUIRED_ROLES)，第 76 行 parseRequiredRoles(metadata.get(...))
+OR 还是 AND | OR（任意一个即可） | 第 86 行方法名就是 hasAnyRole；注释第 85 行写 "OR 语义校验"；RbacChecker 第 25 行注释 "任意一个即可通过，OR 语义"
+白名单怎么跳过 | RbacAuthFilter 自己不做白名单判断。它的"跳过"条件是 exchange.getAttribute(AuthGlobalFilter.ATTR_CLAIMS) == null 就直接 chain.filter（第 59–61 行），这其实是利用了上游 AuthGlobalFilter 的行为：AuthGlobalFilter 对白名单路径直接跳过、不往 exchange 写 claims（见 AuthGlobalFilter 第 64–67 行）。另外还有两层跳过：Route 为 null（第 65–68 行）或 metadata 没配 required-roles（第 70–73 行）或配了但解析为空（第 77–79 行） | 
+roles 是从 token 解还是查库 | RbacAuthFilter 自己既不解 token 也不查库，它只读 X-Roles 请求头（第 82 行）。解 token 是上游 AuthGlobalFilter 做的（AuthGlobalFilter 第 83 行 jwtService.parse(token)、第 98 行从 claims 取 roles），且全链路看不到任何查库代码 | 
+路径 | 被测对象
+RateLimiterTest.java | 限流
+SignVerifyTest.java | 签名验证
+TokenBlacklistTest.java | 黑名单
+JwtServiceTest.java | JWT 解析

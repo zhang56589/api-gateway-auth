@@ -1,0 +1,42 @@
+面试速查表
+【P0 — 必须滚瓜烂熟】
+【P1 — 要能流畅答】
+【P2 — 知道即可】
+
+代码与 README 不一致汇总
+额外发现：RateLimitProperties 里有 defaultBucket（capacity=100, refillRate=10），但 RateLimiter.multiDimensionalCheck() 只取 perUser/perIp/perPath，defaultBucket 是死代码，从未被使用。
+
+以上所有结论均来自实际代码文件逐行验证，可放心作为面试答案。
+思考过程
+面试速查表已全部生成完毕。有一个需要特别提醒的安全发现：
+SignVerifyFilter 存在实质性安全漏洞——README 声称的"时间窗 ±5min + nonce SET NX 防重放"两步校验，在 SignVerifyFilter 中根本没执行。该 Filter 完全绕过了 SignVerifier.verify() 方法（那个方法里有完整的时间窗+nonce逻辑），自己手写了一个只做 HMAC-SHA256 签名比对的简化版本。这意味着攻击者可以：
+用过期的 timestamp 重放请求（无时间窗校验）
+用同一个 nonce 发送多次请求（无防重放）
+面试时如果被问到签名校验实现，可以主动提这个点——说明你看过代码而不只是读过 README。
+
+# | 问题 | 代码事实答案 | 代码依据 | README 是否一致
+1 | JWT 加黑名单是否变有状态？存什么范围？ | JWT 本身无状态（签名校验不依赖服务端存储），但黑名单 检查环节引入了状态。黑名单只存 主动登出/强制失效的 jti（jwt:bl:{jti}），不是全量 token | TokenBlacklist.java:27 KEY_PREFIX="jwt:bl:"; AuthController.java:122/153/158 仅主动操作时写入 | 一致
+2 | 黑名单 TTL 怎么算？ | remainingTtl = Math.max(0, (claims.exp - System.currentTimeMillis()) / 1000)，即 Token 剩余有效期秒数。黑名单 Redis key 设置 EX 自动过期 | JwtService.java:118-125 remainingSeconds(); TokenBlacklist.java:41-53 addToBlacklist() 调 redis.opsForValue().set(key,"1",ttlSec,SECONDS) | 一致
+3 | Lua 令牌桶各步骤对应行 | EXISTS 判断→L23；HMGET→L33；补 token 计算→L44-50；min 封顶→L46-48（if newTokens > capacity then newTokens = capacity）；消费→L54-56；EXPIRE 兜底→L59（放行）/L67（限流）；retryAfter 计算→L64 math.ceil(missing / refillRate) | rate_limit.lua:23-69 | 一致（README 有简化版伪码）
+4 | 三维度限流串行/并行？短路？回滚？Retry-After 来源？ | 串行，按 user→ip→api 顺序逐个调 tryAcquire()，任一 throttled 立即 return new MultiResult(r,"xxx") 短路，后续维度 不执行。无回滚（Redis 已消费的 token 不退回）。Retry-After 即 第一个触发限流维度的 Lua 返回值 | RateLimiter.java:77-99 multiDimensionalCheck() | 一致
+5 | 多网关令牌桶全局/单机？bucketKey 拼接？ | 全局集中在 Redis，bucketKey = "rl:" + dimension + ":" + sanitize(value)，sanitize 做非法字符转义和 128 字符截断，无节点标识——多节点共享同桶 | RateLimiter.java:25 KEY_PREFIX="rl:"; L49 bucketKey = KEY_PREFIX + dimension + ":" + sanitize(value); L102-106 sanitize() | 一致
+6 | RBAC 角色变更实时生效吗？roles 烧哪？ | 不实时生效。roles 烧在 Access Token 的 claim 里（issueAccessToken 时写 claim(JwtConstants.CLAIM_ROLES, roles)），AuthGlobalFilter 解析后注入 X-Roles 头给下游。只有等 Token 过期或登出入黑名单后，重新登录才拿新 roles | JwtService.java:58 签发时烧 roles；AuthGlobalFilter.java:98-103 解析注入；RbacAuthFilter.java:82-83 读 X-Roles 校验 | 一致
+7 | 7 个 GlobalFilter 的 order | TraceIdFilter=-100；AuthGlobalFilter=-90；ReplayProtectFilter=-80；RbacAuthFilter=-70；RateLimitFilter=-60；SignVerifyFilter=-50；SensitiveHeaderFilter=-40 | 各 Filter 类 getOrder()：TraceIdFilter.java:75-77; AuthGlobalFilter.java:158-161; ReplayProtectFilter.java:89-92; RbacAuthFilter.java:129-132; RateLimitFilter.java:122-125; SignVerifyFilter.java:157-160; SensitiveHeaderFilter.java:115-118 | 一致
+8 | 压测数据 | 有。scripts/test-rate-limit.sh 存在：60 次请求压 per-user 50 容量的桶，验证 429 拦截、Retry-After 响应头、令牌补充后恢复。无压测结果文件，脚本里无固定结果输出 | scripts/test-rate-limit.sh 全文件；README L239 目录结构提及 | 一致
+# | 问题 | 代码事实答案 | 代码依据 | README 是否一致
+9 | Redis 不可用时 ReplayProtectFilter 是 fail-open 还是 fail-close？ | fail-close。filter() 直接调 blacklist.isBlacklisted(jti)，无 try-catch。TokenBlacklist.isBlacklisted() 直接 redis.hasKey()，也无 catch。Redis 异常向上穿透导致请求失败。与同项目 RateLimiter 的 fail-open 不对称 | ReplayProtectFilter.java:64-68（无 catch）; TokenBlacklist.java:68-73; 对比 RateLimiter.java:60-64 有 fail-open 兜底 | 不一致：README 未提及此差异，RateLimiter fail-open 是显式设计，ReplayProtectFilter fail-close 是隐式结果
+10 | Access Token 和 Refresh Token 的 jti 是否都写黑名单？refresh rotation 是否实现？ | 都写。logout() 同时 blacklistToken(access) + blacklistToken(refresh)。refresh rotation 已实现：refresh() 里旧 Refresh Token 入黑名单（TTL=剩余有效期），新 Refresh Token 签发——一次性使用 | AuthController.java:122 blacklist.blacklistToken(refreshToken, jwtService); L153+L158 logout 里 Access + Refresh 同时黑名单 | 一致
+11 | 签名串拼接顺序；恒定时间比对 API；timestamp 窗口；nonce SET NX 在哪 | 拼接：method.toUpperCase() + path + timestamp + nonce + bodyHash。恒定时间比对：SignVerifyFilter 自己手写了 constantTimeEquals()（`diff | = a[i] ^ b[i]`），未调 SignVerifier。timestamp 窗口和 nonce SET NX 完全没执行——SignVerifyFilter 绕过了 SignVerifier.verify() 的完整校验链，只调了两个工具方法（sha256Hex、hmacSha256Base64） | SignVerifyFilter.java:99-108 自己算签名并 constantTimeEquals 比对；SignVerifier.java:47-90 verify() 有完整流程（L63 时间窗、L71 SET NX）——但未被调用
+12 | SensitiveHeaderFilter 先 strip 还是先注入？strip 名单硬编码？注入 key？会不会把自己注入的也 strip？ | 先存值→再 strip→最后注入。strip 名单 硬编码：EXACT_MATCH 6 个 key（X-User-Id/X-Username/X-Roles/X-Token-Type/X-Trace-Id/X-Forwarded-User）+ X-Internal-* 前缀匹配。注入 key：X-User-Id、X-Username、X-Roles、X-Trace-Id。先 strip 后注入，不会把自己注入的也 strip（因为已经过了 strip 阶段）。但 X-Token-Type 被 strip 后未重新注入——下游丢失 | SensitiveHeaderFilter.java:42-48 硬编码名单; L80-96 strip; L99-107 注入；L42 EXACT_MATCH 含 HEADER_TOKEN_TYPE，但 L99-107 注入无 HEADER_TOKEN_TYPE | README 未提及 X-Token-Type 丢失，但核心 strip+注入 逻辑与 README 描述一致
+13 | WebFlux 全局异常处理用什么？GlobalFilter 异常能被捕获吗？ | 用 @RestControllerAdvice（GlobalErrorHandler），仅兜底 AuthController。GlobalFilter 里的异常 不会被捕获——各 Filter 全部直接 response.writeWith() 短路返回，不抛异常 | GlobalErrorHandler.java:15-16 @RestControllerAdvice; 注释 L11-13 明确说"GlobalFilter 异常不会走到此处" | README 未详述此点，但"统一异常与响应"整体描述与代码一致
+14 | Filter 写 response 怎么保证只写一次？有没有工具方法？ | 无统一工具方法。每个 Filter 自己实现 writeUnauthorized/writeForbidden/writeThrottled，无 response.isCommitted() 检查。靠过滤器链顺序+短路 return 保证：前面 Filter 写了 response 后 return，不再往下走。但理论上同一个 response 对象被多次 write 有风险 | AuthGlobalFilter.java:142-156; ReplayProtectFilter.java:73-87; RateLimitFilter.java:104-120; SignVerifyFilter.java:141-155 — 各自重复实现，均无 isCommitted 检查 | README 未提及此实现细节
+15 | 熔断/降级/超时 | 未实现。Grep circuit/hystrix/fallback/timeout 只匹配到 RbacAuthFilter 注释"无 Route（fallback 情况）"——这是 Gateway fallback 路由场景，不是断路器。pom.xml 无 resilience4j 依赖 | Grep 结果：仅 RbacAuthFilter.java:66 注释含 fallback；pom.xml 无 resilience4j 依赖 | README 未提及熔断降级
+# | 问题 | 代码事实答案 | 代码依据 | README 是否一致
+16 | BCrypt cost 是多少？在哪配置？ | cost=10（BCryptPasswordEncoder 无参构造默认值）。直接 new BCryptPasswordEncoder() 内联在 AuthController 字段初始化里，无配置项 | AuthController.java:30 private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder() | 不一致：README 简历亮点 L272 写"BCrypt cost=12 密码哈希"
+17 | Testcontainers 用在哪些测试类？Lua 真执行还是 Mock？ | 4 个测试类：JwtServiceTest、TokenBlacklistTest、RateLimiterTest、SignVerifyTest。RateLimiterTest 真 Lua：@Testcontainers + @Container GenericContainer("redis:7-alpine")，从 classpath 加载 lua/rate_limit.lua 注册为 DefaultRedisScript，直接在真实 Redis 容器执行，绝对不 Mock | RateLimiterTest.java:25 @Testcontainers; L33 new GenericContainer("redis:7-alpine"); L49-58 加载 Lua 脚本注册 DefaultRedisScript | 一致
+18 | appSecret 从哪注入？硬编码风险？ | 从 application.yml 配置注入，环境变量 ${SIGN_APP_SECRET} / ${JWT_SECRET}，有明文 fallback 默认值（demo-app-secret-change-in-production-please! / change-me-to-a-strong-secret-key-with-32-bytes-minimum!）。生产环境忘设环境变量就用 demo 密钥，有硬编码风险 | application.yml:87 jwt.secret: ${JWT_SECRET:...fallback...}; L127 sign.app-secret: ${SIGN_APP_SECRET:...fallback...}; SignProperties.java:16 + JwtProperties.java:15 | README 简历亮点说"密钥从环境变量注入，禁止硬编码"，但代码有 fallback 默认值——不一致：README 说"禁止硬编码"，代码写了 demo 密钥硬编码 fallback
+# | README 说法 | 代码事实 | 不一致类型
+11 | "请求签名校验：HMAC-SHA256；时间窗 ±5min；nonce SET NX 防重放" | SignVerifyFilter 完全绕过了 SignVerifier.verify()，自行手写简化版只做 HMAC-SHA256 签名比对。时间窗校验和 nonce SET NX 防重放未执行 | 严重安全缺失
+16 | "BCrypt cost=12 密码哈希" | new BCryptPasswordEncoder() 无参构造，默认 cost=10 | 参数值不一致
+18 | "密钥从环境变量注入，禁止硬编码" | application.yml 写了明文 fallback 默认值：demo-app-secret-change-in-production-please! / change-me-to-a-strong-secret-key-with-32-bytes-minimum!。生产忘设环境变量即用 demo 密钥 | 安全声明与代码矛盾
+9 | （README 未提及但面试可能被问）——RateLimiter Redis 异常 fail-open，隐式设计 | ReplayProtectFilter 隐式 fail-close（无 catch），与同项目限流模块 不对称。意味着 Redis 短暂抖动时登出用户无法访问，正常用户被限流但放行 | 未声明的行为差异

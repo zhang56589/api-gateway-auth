@@ -67,9 +67,9 @@ services:
     environment:
       SERVER_PORT: "8080"
       SPRING_PROFILES_ACTIVE: docker
-      # 关键密钥 —— 必须在 .env 覆盖（生产环境）
-      JWT_SECRET: ${JWT_SECRET:-please-change-in-docker-compose-env-file-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx}
-      SIGN_APP_SECRET: ${SIGN_APP_SECRET:-please-change-in-production-app-secret-please!!xxxxxxxxxxxxxxx}
+      # 关键密钥 —— 必须通过 .env 文件或环境变量显式传入，无 fallback（启动时 @PostConstruct 校验）
+      JWT_SECRET: ${JWT_SECRET}
+      SIGN_APP_SECRET: ${SIGN_APP_SECRET}
       # 内部服务名（Docker Compose 网络内 DNS）
       REDIS_HOST: redis
       REDIS_PORT: "6379"

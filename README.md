@@ -116,6 +116,13 @@ sequenceDiagram
 ### 方式一：docker-compose 一键启动
 
 ```bash
+# 0. [必须] 在项目根目录创建 .env，显式传入两个密钥（无 fallback，启动时强制校验）
+#    JWT_SECRET 长度 ≥ 32 字节；SIGN_APP_SECRET 长度 ≥ 16 字节
+cat > .env << 'EOF'
+JWT_SECRET=your-strong-jwt-secret-at-least-32-bytes-minimum!!
+SIGN_APP_SECRET=your-signing-secret-key-please-change-it-now
+EOF
+
 # 1. 构建镜像并启动（MySQL + Redis + Gateway）
 docker compose up -d --build
 
@@ -150,12 +157,16 @@ docker run -d -p 6379:6379 redis:7-alpine
 docker run -d -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root \
   -v $(pwd)/sql/init.sql:/docker-entrypoint-initdb.d/init.sql mysql:8
 
-# 2. 启动网关（dev profile，本地 DB/Redis）
+# 2. [必须] 设置两个密钥（application.yml 无 fallback，启动时 @PostConstruct 校验）
+export JWT_SECRET=your-strong-jwt-secret-at-least-32-bytes-minimum!!
+export SIGN_APP_SECRET=your-signing-secret-key-please-change-it-now
+
+# 3. 启动网关（dev profile，本地 DB/Redis）
 java -jar target/api-gateway-auth.jar --spring.profiles.active=dev
 # 或：
 mvn spring-boot:run -Dspring-boot.run.profiles=dev
 
-# 3. 健康检查
+# 4. 健康检查
 curl http://localhost:8080/actuator/health
 ```
 
@@ -267,7 +278,7 @@ api-gateway-auth/
 
 1. **自研轻量 API 网关**：基于 Spring Cloud Gateway 全局过滤器链实现统一认证鉴权（**JWT 双 Token + Redis 黑名单动态 TTL 防重放**）、RBAC 接口级授权、多维度 Redis + **Lua 原子令牌桶限流**（userId/IP/path 三维度）、HMAC-SHA256 请求签名校验（时间窗 + nonce SET NX），不引入 Spring Security 全家桶，业务服务零侵入接入。
 
-2. **高安全设计**：黑名单 TTL 动态计算（Token 剩余有效期，Redis 自动清理无需定时任务）；敏感 Header 移除伪造值后由网关注入唯一可信版本；签名恒定时间比对防时序攻击；TraceId 在 `doFinally` 中清理防 EventLoop 线程池串扰；密钥从环境变量注入，禁止硬编码。
+2. **高安全设计**：黑名单 TTL 动态计算（Token 剩余有效期，Redis 自动清理无需定时任务）；敏感 Header 移除伪造值后由网关注入唯一可信版本；签名恒定时间比对防时序攻击；TraceId 在 `doFinally` 中清理防 EventLoop 线程池串扰；密钥强制从环境变量注入（启动时 `@PostConstruct` 校验长度 ≥ 32/16 字节，不配或过短直接拒绝启动），禁止硬编码 fallback。
 
 3. **工程化完备**：Maven 单模块 2000+ 行精简代码，Testcontainers 起真实 Redis 覆盖 JwtService / TokenBlacklist / RateLimiter / SignVerifier 核心类单元测试（**Lua 脚本不 Mock 直接执行**），Docker Compose 一键启动，多阶段 Dockerfile 非 root 用户运行，BCrypt cost=12 密码哈希。
 

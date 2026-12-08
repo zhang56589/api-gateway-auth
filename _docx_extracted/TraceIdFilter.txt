@@ -1,0 +1,97 @@
+以下是逐问回答，全程只读代码、不引 README。
+
+1. order 值及原因
+① 结论：order = -100，硬编码常量；是 7 个 GlobalFilter 中最小的值（最前置执行）。原因：TraceIdFilter 是过滤器链入口，所有日志、所有响应头、所有下游 filter 都依赖 traceId。
+② 代码依据
+TraceIdFilter.java L35：private static final int ORDER = -100;
+TraceIdFilter.java L75-77： 
+@Overridepublic int getOrder() {
+    return ORDER;
+}
+
+无 @Order 注解，只有 getOrder() 返回。
+③ 代码中未体现：源码未写注释说明"为什么必须 -100 而不是 -200"。
+
+2. 读写了哪些 exchange attribute、请求头、响应头
+① 结论
+② 代码依据
+exchange attribute 写：TraceIdFilter.java L52：exchange.getAttributes().put(ATTR_TRACE_ID, traceId);
+原请求头读：L43：exchange.getRequest().getHeaders().getFirst(JwtConstants.HEADER_TRACE_ID)
+下游请求头写：L58-60： 
+ServerHttpRequest mutated = exchange.getRequest().mutate()
+        .header(JwtConstants.HEADER_TRACE_ID, traceId)
+        .build();
+
+响应头写：L55：exchange.getResponse().getHeaders().set(JwtConstants.HEADER_TRACE_ID, traceId);
+③ 代码中未体现：TraceIdFilter 自己没有读任何 exchange attribute；但下游 filter 读了它写的 gatewayTraceId：
+SensitiveHeaderFilter.java L78：String traceId = exchange.getAttribute(TraceIdFilter.ATTR_TRACE_ID);
+
+3. 调用了哪些外部依赖、调了什么方法
+① 结论：没有 Redis / MySQL / Service 层调用。只调了一个工具类 TraceIdHolder，以及 SLF4J 的 MDC。
+② 代码依据
+再展开 TraceIdHolder 的真实实现（TraceIdHolder.java）：
+generate() → UUID.randomUUID().toString().replace("-", "")（L24）
+set() → HOLDER.set(traceId) + MDC.put(KEY, traceId)（L28-29）
+remove() → HOLDER.remove() + MDC.remove(KEY)（L41-42）
+③ 代码中未体现：TraceIdFilter 不访问 Redis/DB。
+
+4. 异常路径处理
+① 结论：代码中未体现 TraceIdFilter 自己写 response 的逻辑。filter 体内没有 try/catch、没有写 ServerHttpResponse 的代码、没有返回特定 status code 的分支。它只做赋值、写 MDC、放行 chain.filter(...)。
+② 代码依据
+TraceIdFilter.java 全文 L41-72 没有任何：
+try { ... } catch (Exception e) { ... }
+exchange.getResponse().setStatusCode(...)
+return response.writeWith(...)
+唯一涉及异常路径的是 doFinally——它不处理异常，只做清理，无论请求正常完成还是抛异常都会执行。
+③ 代码中未体现：无 status body 设置（和 AuthGlobalFilter、ReplayProtectFilter、RateLimitFilter、RbacAuthFilter、SignVerifyFilter 都不同）。
+
+5. MDC/TraceIdHolder 的 put/remove 位置 + doFinally 清理 + 响应头写入时机
+5a. TraceIdHolder / MDC 的 put 位置
+TraceIdFilter 里只调用了 TraceIdHolder.set(traceId)（L49），set() 内部做两件事：
+TraceIdHolder.java L28：HOLDER.set(traceId) ← ThreadLocal put
+TraceIdHolder.java L29：MDC.put(KEY, traceId) ← SLF4J MDC put
+KEY 常量：TraceIdHolder.java L16：public static final String KEY = "traceId";
+5b. remove 位置（TraceIdFilter 里有两处，实际只清理同一组 key）
+TraceIdFilter.doFinally 里 L67-71：
+.doFinally(signalType -> {
+    TraceIdHolder.remove();   // 内部 HOLDER.remove() + MDC.remove(KEY)
+    MDC.remove(TraceIdHolder.KEY);  // ← 这一行是**冗余的**，TraceIdHolder.remove() 已经做了 MDC.remove
+});
+实际清理的 key 只有一个："traceId"（ThreadLocal 的 key 是 ThreadLocal 实例本身，MDC 的 key 是 "traceId"）。
+5c. 响应头 X-Trace-Id 写入阶段
+L55：exchange.getResponse().getHeaders().set(JwtConstants.HEADER_TRACE_ID, traceId);
+写入时机在 filter 链最开头，在 chain.filter(mutatedExchange) 之前就 set 到了 exchange.getResponse().getHeaders() 里。之后整个链都会带着这个响应头。
+5d. 全项目其他 TraceIdHolder.get() 读点
+
+6. 单元测试
+① 结论：代码中未体现 TraceIdFilter 的单元测试类。
+② 代码依据
+全仓库 src/test 下仅 4 个测试文件：
+src/test/java/com/example/gateway/RateLimiterTest.java
+src/test/java/com/example/gateway/SignVerifyTest.java
+src/test/java/com/example/gateway/TokenBlacklistTest.java
+src/test/java/com/example/gateway/JwtServiceTest.java
+无 TraceIdFilterTest.java，无 TraceIdFilter 字样出现在 test 目录下。
+③ 代码中未体现：TraceIdFilter、TraceIdHolder 均无单元测试覆盖。
+
+与 README 描述不一致的地方
+未发现（按约定本次不读 README；若需要交叉验证请显式授权）。
+
+额外代码观察（非用户问题，但读者可能关心）
+doFinally 里 MDC.remove(TraceIdHolder.KEY) 是冗余的——TraceIdHolder.remove() L41-42 已经调用了 MDC.remove(KEY)。
+TraceIdFilter 是 7 个 GlobalFilter 中唯一不写 response 的——其他 6 个（AuthGlobal / ReplayProtect / RbacAuth / RateLimit / SignVerify / SensitiveHeader）都有 writeXXX() 方法返回 JSON + 特定 HTTP status。
+Response 头 X-Trace-Id 在 chain 之前 set，这是"先写响应头、后执行下游"模式——下游 filter 理论上可以覆盖，但按 order 链 SensitiveHeaderFilter(-40) 是最后一个，它读取 ATTR_TRACE_ID 重新注入，不会覆盖 response 头。
+
+类型 | 读 | 写
+exchange attribute | 无（TraceIdFilter 自己第一个跑，上游没人写） | gatewayTraceId（常量 ATTR_TRACE_ID）
+原请求头 | X-Trace-Id（JwtConstants.HEADER_TRACE_ID） | —
+下游转发请求头 | — | X-Trace-Id（通过 request.mutate().header(...) 覆盖/注入）
+响应头 | — | X-Trace-Id（response.getHeaders().set(...)）
+依赖 | 调用位置 | 方法
+TraceIdHolder | L46 | generate()
+TraceIdHolder | L49 | set(traceId)
+TraceIdHolder | L69 | remove()
+MDC（SLF4J） | L70 | remove(TraceIdHolder.KEY)
+位置 | 行号 | 用途
+ReplayProtectFilter.java | L65 | 黑名单被踢时的 warn 日志：log.warn("[replay] token is blacklisted jti={}, traceId={}", jti, TraceIdHolder.get())
+ApiResponse.java | L36/L40/L44/L48 | 所有统一响应体把 traceId 写进 JSON body 的 traceId 字段

@@ -27,7 +27,7 @@ public class AuthController {
     private final JwtService jwtService;
     private final TokenBlacklist blacklist;
     private final JwtProperties jwtProperties;
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder(12);
 
     public AuthController(UserMapper userMapper,
                           JwtService jwtService,

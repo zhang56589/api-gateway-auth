@@ -43,13 +43,31 @@ public class SignVerifier {
 
     /**
      * 校验签名。失败抛 {@link SignVerifyException}，返回 true 表示成功。
+     *
+     * @param body 原始请求体（可为 null，内部会做 sha256Hex）
      */
     public boolean verify(String method, String path, String body,
                           String timestampHeader, String nonceHeader, String signatureHeader) {
+        String bodyHash = sha256Hex(body == null ? "" : body);
+        return verifyWithBodyHash(method, path, bodyHash, timestampHeader, nonceHeader, signatureHeader);
+    }
+
+    /**
+     * 校验签名（调用方已提前算好 bodyHash 的场景，如网关 Filter 从 {@code X-Body-Hash} 头取）。
+     *
+     * <p>包含完整安全校验链：必填头 → 时间窗 → nonce 防重放 → HMAC-SHA256 恒定时间比对。</p>
+     *
+     * @param bodyHash 客户端提前算好的 SHA-256 hex 摘要（空 body 应为 SHA256("")）
+     */
+    public boolean verifyWithBodyHash(String method, String path, String bodyHash,
+                                      String timestampHeader, String nonceHeader, String signatureHeader) {
 
         // 1) 必填项
         if (timestampHeader == null || nonceHeader == null || signatureHeader == null) {
             throw new SignVerifyException("Missing signature headers (X-Timestamp/X-Nonce/X-Signature)");
+        }
+        if (bodyHash == null) {
+            throw new SignVerifyException("X-Body-Hash is null");
         }
 
         // 2) 时间窗校验（±window 秒）
@@ -74,8 +92,7 @@ public class SignVerifier {
             throw new SignVerifyException("Duplicate nonce (replay attack)");
         }
 
-        // 4) 计算期望签名
-        String bodyHash = sha256Hex(body == null ? "" : body);
+        // 4) 计算期望签名（bodyHash 直接复用调用方算好的）
         String signStr = nullToEmpty(method).toUpperCase() + nullToEmpty(path)
                 + timestamp + nonceHeader + bodyHash;
         String expected = hmacSha256Base64(signStr, props.getAppSecret());

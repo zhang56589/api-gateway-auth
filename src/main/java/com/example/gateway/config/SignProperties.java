@@ -1,5 +1,6 @@
 package com.example.gateway.config;
 
+import jakarta.annotation.PostConstruct;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.Map;
@@ -62,5 +63,18 @@ public class SignProperties {
 
     public String header(String key) {
         return header.getOrDefault(key, key);
+    }
+
+    /** 启动时校验密钥：非空 + 长度 ≥ 16 字节（HMAC-SHA256 最低合理长度）。 */
+    @PostConstruct
+    public void validate() {
+        if (appSecret == null || appSecret.isBlank()) {
+            throw new IllegalStateException(
+                    "sign.app-secret (env SIGN_APP_SECRET) must be configured, empty fallback is not allowed");
+        }
+        if (appSecret.length() < 16) {
+            throw new IllegalStateException(
+                    "sign.app-secret is too short, must be at least 16 bytes, current length=" + appSecret.length());
+        }
     }
 }

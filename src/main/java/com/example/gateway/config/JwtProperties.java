@@ -1,5 +1,6 @@
 package com.example.gateway.config;
 
+import jakarta.annotation.PostConstruct;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
@@ -66,10 +67,16 @@ public class JwtProperties {
         this.whitelist = whitelist;
     }
 
-    /** 密钥长度校验，启动时调用。 */
+    /** 启动时校验密钥：非空 + 长度 ≥ 32 字节（256 bit）。 */
+    @PostConstruct
     public void validate() {
-        if (secret == null || secret.length() < 32) {
-            throw new IllegalStateException("jwt.secret must be at least 32 bytes (256 bits)");
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException(
+                    "jwt.secret (env JWT_SECRET) must be configured, empty fallback is not allowed");
+        }
+        if (secret.length() < 32) {
+            throw new IllegalStateException(
+                    "jwt.secret must be at least 32 bytes (256 bits), current length=" + secret.length());
         }
     }
 }

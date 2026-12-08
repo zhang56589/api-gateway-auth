@@ -1,0 +1,135 @@
+源码和全部关联类已读完，下面逐项回答。
+
+问题 1：Filter 的 order 是多少？为什么是这个值？
+① 结论：-60。
+② 代码依据
+文件：RateLimitFilter.java
+字段 private static final int ORDER = -60;（第 39 行）
+方法 getOrder()（第 122–125 行）直接 return ORDER;
+类注释（第 32 行）写明 <p>order = -60</p>
+为什么是 -60： 结合同仓库已读的另外两个 GlobalFilter：
+Gateway 中 order 值越小越先执行。RateLimitFilter 内部依赖 X-User-Id 请求头（第 62 行读 JwtConstants.HEADER_USER_ID），这个头由 AuthGlobalFilter（order=-90）写入，所以限流必须排在认证之后才能拿到真实 userId。同时它排在最末（-60），意味着经过了"认证 → 授权 → 限流"三道关卡后才到达下游业务。三个 filter 顺序恰好是 -90 → -70 → -60。
+
+问题 2：读写了哪些 exchange attribute？读写了哪些请求头 / 响应头？
+① 结论：exchange attribute 不读也不写。请求头全部读，响应头全部写。
+② 代码依据
+exchange attribute：代码中未体现。整类没有任何 exchange.getAttribute() 或 exchange.getAttributes().put() 调用。
+请求头（全部是读）：
+请求体：不读。
+响应头（全部是写，仅在限流拒绝路径）：
+
+问题 3：调用了哪些外部依赖？分别调了什么方法？
+**① 结论：直接依赖只有三个本地 Bean，但 RateLimiter 内部真实访问 Redis + Lua。没有 MySQL。
+② 代码依据
+构造注入（第 45–51 行）：
+public RateLimitFilter(RateLimiter rateLimiter,
+                       RateLimitProperties props,
+                       ObjectMapper objectMapper)
+Filter 自身调用：
+RateLimiter（RateLimiter.java）内部调用：
+Lua 脚本参数：
+KEYS[1] = bucketKey（如 "rl:user:anon"）
+ARGV[1] = capacity，ARGV[2] = refillRate，ARGV[3] = nowMillis
+MySQL 调用：代码中未体现。 整个限流链路不查库。
+
+问题 4：异常路径怎么处理？抛异常还是直接写 response？写 response 时 status 和 body 怎么设？
+① 结论：Filter 自身 不捕获异常、不抛异常，也不会因为限流以外的原因主动写 response。限流拒绝路径直接写 429。Redis 异常在下游 RateLimiter 里做了 fail-open 兜底，不会冒泡到 Filter。
+② 代码依据
+限流拒绝路径（第 76–80 行）：
+if (check.throttled()) {
+    log.warn(...);
+    return writeThrottled(exchange, check.retryAfter());
+}
+writeThrottled（第 104–120 行）的 response 设置：
+Redis 异常兜底在 RateLimiter.tryAcquire 里（RateLimiter.java 第 60–64 行）：
+if (result == null || result.size() < 2) {
+    log.error("[ratelimit] Lua script returned null/invalid, fail-open ...");
+    return Result.pass(0);  // 放行，不拦截
+}
+所以 Redis 挂了会 fail-open，不会导致请求 500 或 Filter 抛异常。
+Filter 自身没有 try/catch：props.isEnabled()、multiDimensionalCheck()、extractClientIp() 都没有被 try/catch 包裹。如果 RateLimiter 抛 unchecked 异常（例如 sanitize 逻辑不会抛），会冒泡到 Gateway 框架。但正常路径下这个风险很低，因为 RateLimiter 自己已经兜底了。
+
+问题 5：三维度 userId/IP/path 是串行调三次 Lua 还是并行？任一维度失败后其余还会执行吗？Retry-After 取哪个维度？bucketKey 怎么拼接？
+全部看 RateLimiter.java 的 multiDimensionalCheck（第 77–99 行）：
+5-1 串行还是并行？
+串行。 代码（第 80–97 行）是三个顺序 if 块，每个里调一次 tryAcquire。tryAcquire 内部调 redis.execute(...)，三次 Lua 依次发，Redis 单线程顺序执行。不是并行（没有 CompletableFuture、Mono.zip、parallelStream 等）。
+// 用户维度
+if (props.getPerUser().isEnabled()) {
+    Result r = tryAcquire("user", ...);
+    if (r.throttled()) return new MultiResult(r, "user");
+}
+// IP 维度
+if (props.getPerIp().isEnabled()) {
+    Result r = tryAcquire("ip", ...);
+    if (r.throttled()) return new MultiResult(r, "ip");
+}
+// 路径维度
+if (props.getPerPath().isEnabled()) {
+    Result r = tryAcquire("api", ...);
+    if (r.throttled()) return new MultiResult(r, "api");
+}
+5-2 任一维度失败后其余还会执行吗？
+不会。 短路求值，第一个触发限流的维度就让 multiDimensionalCheck 直接 return 了（上面代码三个 if (r.throttled()) return ...）。如果 user 维度先拦，ip 和 path 都不会再调。
+5-3 Retry-After 取哪个维度的值？
+取第一个触发限流的那个维度的 retryAfter。 RateLimitFilter.writeThrottled(exchange, check.retryAfter())（第 79 行）里的 check.retryAfter() 就是 MultiResult.retryAfter() → result.retryAfterSeconds()（RateLimiter.java 第 119 行），而 result 就是第一个 throttled 维度返回的那个 Result。
+所以 Retry-After 不是三个维度的最大值，就是第一个被检查到超限的那个维度的原始值。
+5-4 bucketKey 怎么拼接？
+拼接规则（RateLimiter.java 第 49 行）：
+String bucketKey = KEY_PREFIX + dimension + ":" + sanitize(value);
+其中：
+KEY_PREFIX = "rl:"（第 25 行）
+dimension = "user" / "ip" / "api"（注意 path 维度的 dimension 传的是 "api" 不是 "path"，见第 94 行）
+sanitize(value)（第 102–106 行）：把空白、反斜杠、/、冒号、*?<>| 都替换成 _，长度超过 128 截断
+示例：
+userId="u123" → rl:user:u123
+IP="10.0.0.1" → rl:ip:10.0.0.1
+path="/api/v1/user/list" → rl:api:_api_v1_user_list（/ 被替换为 _）
+另外，三个维度是否真正执行还受配置开关控制（RateLimitProperties.BucketConfig.enabled），默认三个都是 true（RateLimitProperties 第 18、21、24 行）。
+
+问题 6：有没有单元测试？测试类路径？测了哪些 case？
+① 结论：有。 但注意测试的是 RateLimiter 类，不是 RateLimitFilter。
+② 代码依据
+文件：RateLimiterTest.java
+技术栈：Testcontainers 真实 Redis 7 + 真 Lua 脚本执行，不 Mock。注释（第 23 行）明确写"绝对不 Mock"。加载的 Lua 脚本路径是 classpath 下 lua/rate_limit.lua（第 51 行）。
+缺失 / 未覆盖的 case（代码中未体现）：
+RateLimitFilter 本身的单元测试（没有 RateLimitFilterTest.java）
+extractClientIp 的三种 IP 来源（XFF / X-Real-IP / remoteAddress）分支测试
+multiDimensionalCheck 的短路逻辑（user 维度限流后 ip/path 不再执行）
+sanitize 的转义与超长截断
+writeThrottled 返回的 429 响应体格式和 Retry-After 头
+JsonProcessingException fallback 路径
+ObjectMapper.writeValueAsBytes 抛异常时的兜底
+
+代码与 README 描述不一致的地方
+未发现。（按要求"只读代码、不读 README"，本段落基于源码内部注释与实现的自洽性判断——类注释声明的"userId / IP / path 三维度同时执行限流检查，任一触发则返回 429"、order=-60 均能在实现中找到完全对应；RateLimiter 注释声明的"保证原子性"与实际用 DefaultRedisScript 执行 Lua 脚本一致；RateLimitProperties 默认值也与测试用例的期望吻合，无自相矛盾。）
+
+Filter | order | 注释说明
+AuthGlobalFilter | -90 | JWT 认证，解析 token、写 X-User-Id 等头
+RbacAuthFilter | -70 | 基于 X-Roles 做角色校验
+RateLimitFilter | -60 | 限流
+Header | 代码位置 | 用途
+X-User-Id | 第 62 行 request.getHeaders().getFirst(JwtConstants.HEADER_USER_ID) | 取用户维度 key；为 null 则降级为 "anon"
+X-Forwarded-For | 第 87 行（extractClientIp 方法） | 取真实客户端 IP，逗号分隔取第一个
+X-Real-IP | 第 92 行 | XFF 不存在时的次选
+Header | 值 | 代码位置
+Content-Type | application/json | 第 107 行 response.getHeaders().setContentType(MediaType.APPLICATION_JSON)
+Retry-After | String.valueOf(Math.max(retryAfter, 1))（秒） | 第 108 行
+依赖 | 调用方法 | 位置 | 用途
+RateLimitProperties | isEnabled() | 第 55 行 | 限流总开关，关闭直接放行
+RateLimiter | multiDimensionalCheck(String userId, String ip, String path) | 第 75 行 | 三维度批量限流检查
+ObjectMapper | writeValueAsBytes(ApiResponse<Void>) | 第 114 行 | 序列化 429 响应体
+外部依赖 | 调用方法 | 位置 | 用途
+Redis（StringRedisTemplate） | execute(DefaultRedisScript, List<String> keys, String... args) | 第 52–58 行 | 执行 Lua 脚本做令牌桶原子操作
+项 | 值 | 代码位置
+HTTP Status | 429 TOO_MANY_REQUESTS | 第 106 行 response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS)
+Content-Type | application/json | 第 107 行
+Retry-After 响应头 | String.valueOf(Math.max(retryAfter, 1)) | 第 108 行（至少 1 秒）
+响应体 | ApiResponse.fail(ApiResponse.TOO_MANY_REQUESTS, "Rate limit exceeded. Retry after N seconds") 经 objectMapper 序列化 | 第 110–111 行
+序列化 fallback | {"code":429,"message":"Rate limit exceeded"} | 第 116 行
+Nested 测试组 | 测试方法 | 验证内容
+Basic（基础放行） | firstPass() | 首次请求 allowed=true，retryAfter=0
+CapacityBoundary（容量边界） | capacityOne() | 容量=1，第 1 次放行，第 2 次拦截
+ | capacityThree() | 容量=3，前 3 次放行，第 4 次拦截
+Refill（令牌补充） | refillOneSec() | 拦截后 Thread.sleep(1100ms) 恢复放行
+RetryAfter 计算 | positiveRetryAfter() | 限流时 retryAfterSeconds >= 1
+KeyIsolation（不同 key 隔离） | differentKeysIsolated() | "ip:1.1.1.1" 被拦后，"ip:2.2.2.2" 仍然放行（独立桶）

@@ -1,0 +1,130 @@
+以下逐条回答，全部基于源码：
+
+1. 全局异常处理：用的是 @RestControllerAdvice 还是 ErrorWebExceptionHandler？Filter 里抛的异常能被它捕获吗？
+用的是 @RestControllerAdvice，不是 ErrorWebExceptionHandler。
+但 GlobalFilter 里的异常不能被它捕获——类注释自己就说了。
+GlobalErrorHandler.java 完整代码：
+@RestControllerAdvice
+public class GlobalErrorHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalErrorHandler.class);
+
+    @ExceptionHandler(GatewayException.class)
+    public ApiResponse<Void> handleGateway(GatewayException ex) {
+        log.warn("[gateway] GatewayException code={} msg={}", ex.getCode(), ex.getMessage());
+        return ApiResponse.fail(ex);
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ApiResponse<Void> handleIllegal(IllegalArgumentException ex) {
+        log.warn("[gateway] IllegalArgumentException msg={}", ex.getMessage());
+        return ApiResponse.fail(ApiResponse.UNAUTHORIZED, ex.getMessage());
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ApiResponse<Void> handleOther(Exception ex) {
+        log.error("[gateway] Unexpected error", ex);
+        return ApiResponse.fail(ApiResponse.INTERNAL_ERROR, "Internal server error");
+    }
+}
+Filter 抛异常能被捕获吗？不能。 依据就在类注释第 11-12 行：
+Spring Cloud Gateway 是 WebFlux 响应式栈，GlobalFilter 里的异常不会走到此处——那部分通过 FilterServer 的错误处理器单独转 JSON。本类仅兜底 AuthController 这类 Controller 层。
+而且实际代码也印证了这点——没有任何 GlobalFilter 抛 GatewayException。所有 Filter（Auth、RateLimit、SignVerify、Rbac、ReplayProtect）都是直接在 Filter 内部写 response 然后 return，根本不走抛异常的路线。GatewayException 这个类实际上只在 AuthController.login/refresh/logout 的 Controller 层业务校验里使用。
+代码中未体现 ErrorWebExceptionHandler 的实现（没有 implements ErrorWebExceptionHandler 的类，也没有 @Bean ErrorWebExceptionHandler）——Filter 异常场景实际上是"各自写 response 兜底"，靠执行顺序保证只有一个 Filter 写。
+
+2. Filter 里直接写 response 时，怎么保证只写一次、且 response 未 commit？
+没有任何 "只写一次" 或 "isCommitted" 检查。全局搜不到 response.isCommitted()。
+实际靠两个机制保证：
+① Filter 执行顺序 + 短路 return。Spring Cloud Gateway GlobalFilter 按 order 升序串行执行，每个 Filter 在命中拦截条件后直接 return writeXxx() 而不再调用 chain.filter(exchange)，后续 Filter 根本不会执行。所以只有"第一个需要拦截的 Filter"有机会写 response。
+② 写 response 的方式本身就是终结式的。工具方法统一返回 Mono<Void> 并写 response body，例如 AuthGlobalFilter.writeUnauthorized（AuthGlobalFilter.java:142-156）：
+private Mono<Void> writeUnauthorized(ServerWebExchange exchange, String message) {
+    ServerHttpResponse response = exchange.getResponse();
+    response.setStatusCode(HttpStatus.UNAUTHORIZED);
+    response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+
+    ApiResponse<Void> body = ApiResponse.fail(ApiResponse.UNAUTHORIZED, message);
+    byte[] bytes;
+    try {
+        bytes = objectMapper.writeValueAsBytes(body);
+    } catch (JsonProcessingException e) {
+        bytes = ("{\"code\":401,\"message\":\"Unauthorized\"}").getBytes(StandardCharsets.UTF_8);
+    }
+    DataBuffer buffer = response.bufferFactory().wrap(bytes);
+    return response.writeWith(Mono.just(buffer));
+}
+writeThrottled、writeForbidden、SignVerifyFilter.writeUnauthorized、ReplayProtectFilter.writeUnauthorized 结构完全一样——都是 setStatusCode + setContentType + 组装 DataBuffer + response.writeWith(Mono.just(buffer))。
+共享点：五个 Filter 各自重复了一份几乎一样的工具方法（没有抽取基类或 Utility），但模式统一。
+没有 committed 检查的风险：如果未来有人把 Filter 的 return 逻辑改错（比如先写 response 又继续调 chain.filter），就会触发 IllegalStateException: Response has already been committed。当前代码靠 order + 短路 return 的"结构性保证"规避了这个问题。
+
+3. TraceId 除了 MDC，还有没有存到 exchange attribute 或 ThreadLocal？分别在哪读？
+三重存储：exchange attribute + ThreadLocal + MDC。
+清理在 TraceIdFilter 的 doFinally 里（第 67-71 行），ThreadLocal 和 MDC 都会 remove，防止 EventLoop 线程池复用串数据。
+代码依据：
+写入：TraceIdFilter.java:49-55（ThreadLocal/MDC 双写 + exchange attribute + 响应头）
+读取：SensitiveHeaderFilter.java:78（exchange attribute）；TraceIdHolder.get() 是公开方法但无调用方
+ThreadLocal 清理：TraceIdFilter.java:69-71
+
+4. 密码哈希：BCrypt cost 是多少？在哪配置的？登录时 matches 在哪调用？
+cost（cost factor / log2 rounds）是 10——BCryptPasswordEncoder 的默认值。因为代码里没有传任何参数。
+依据在 AuthController.java:30：
+private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+BCryptPasswordEncoder 无参构造器的默认 cost = 10（Spring Security 源码：public BCryptPasswordEncoder() { this(-1); }，实际 BCrypt.gensalt 默认 10）。
+在哪配置的？代码中未体现任何自定义 cost 配置。没有 BCryptPasswordEncoder(12)、没有 Bean 注入、没有 ConfigurationProperties。硬编码无参构造。
+登录时 matches 调用点：AuthController.java:62：
+if (!passwordEncoder.matches(req.password(), user.getPasswordHash())) {
+    throw new GatewayException(ApiResponse.UNAUTHORIZED, "Invalid username or password");
+}
+注意：密码哈希没有在网关层做 encoding（只做 matches 校验）——因为网关不负责注册用户，注册应该在独立的用户服务里，网关只做登录时的校验。user.getPasswordHash() 是数据库里存好的 BCrypt hash。
+
+5. 测试：Testcontainers 用在哪些测试类？Lua 脚本是真执行还是 Mock？贴出 RateLimiterTest 里执行 Lua 的那段
+三个测试类用了 Testcontainers，全部基于 GenericContainer("redis:7-alpine")：
+Lua 脚本是真执行，不是 Mock。RateLimiterTest 类注释直接写了："Testcontainers 真实 Redis + 真 Lua 脚本执行，绝对不 Mock"。
+RateLimiterTest 里执行 Lua 的核心代码（RateLimiterTest.java:38-62）：
+@BeforeEach
+void setUp() {
+    var host = redis.getHost();
+    var mappedPort = redis.getMappedPort(REDIS_PORT);
+
+    var connFactory = new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory(
+            new org.springframework.data.redis.connection.RedisStandaloneConfiguration(host, mappedPort)
+    );
+    StringRedisTemplate template = new StringRedisTemplate(connFactory);
+
+    // 真正加载 Lua 脚本（和 RedisConfig 生产代码完全一致）
+    String luaText;
+    try (InputStream is = RateLimiterTest.class.getClassLoader()
+            .getResourceAsStream("lua/rate_limit.lua")) {
+        luaText = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+    } catch (Exception e) {
+        throw new RuntimeException(e);
+    }
+    DefaultRedisScript<List<Long>> script = new DefaultRedisScript<>();
+    script.setScriptText(luaText);
+    script.setResultType((Class<List<Long>>) (Class<?>) List.class);
+
+    RateLimitProperties props = new RateLimitProperties();
+    rateLimiter = new RateLimiter(template, script, props);
+}
+关键证据链：
+@Container GenericContainer redis = new GenericContainer("redis:7-alpine") → 启动真实 Redis 7 容器
+lettuce.LettuceConnectionFactory → 真实连接到这个容器（不是 Embedded Redis，不是 Mock）
+getResourceAsStream("lua/rate_limit.lua") → 从 classpath 加载真实 Lua 脚本文件（和生产代码用的是同一份）
+DefaultRedisScript + StringRedisTemplate → 通过 Lettuce 连接把 Lua 发到真实 Redis 执行
+三个 Testcontainers 测试类的 setUp 模式高度相似（GenericContainer → LettuceConnectionFactory → StringRedisTemplate → 被测类实例），但都各自重复搭建了一遍，没有抽取基类。
+
+总结
+异常处理是 @RestControllerAdvice，Filter 异常走不到它，Filter 们也不自抛异常而是各自写 response 短路返回
+写 response 没有 committed 检查，靠 Filter 顺序 + 短路 return 结构性保证只写一次；五个 Filter 各自重复了一份 writeXxx 工具方法
+TraceId 存三处：ThreadLocal + MDC（TraceIdHolder 双写）+ exchange attribute；读取方是 SensitiveHeaderFilter（exchange attribute）和日志框架（MDC），Response Header 也写了一份回传客户端
+BCrypt cost 默认 10（无参构造），登录 matches 在 AuthController.login 第 62 行
+三个测试类用 Testcontainers Redis，Lua 脚本真执行（从 classpath 加载 + Lettuce 连真实 Redis 容器），不 Mock
+
+存储位置 | 写入 | 读取
+exchange attribute（gatewayTraceId） | TraceIdFilter 第 52 行 | SensitiveHeaderFilter 第 78 行：exchange.getAttribute(TraceIdFilter.ATTR_TRACE_ID) 用来 re-inject X-Trace-Id 头
+ThreadLocal（TraceIdHolder.HOLDER） | TraceIdHolder.set()（TraceIdFilter 第 49 行调） | TraceIdHolder.get()——代码中未体现除 TraceIdHolder 自身外的直接调用方（设计上用于响应头回写或其他边缘场景，但当前 SensitiveHeaderFilter 走的是 exchange attribute，不走 ThreadLocal）
+MDC（traceId） | 同上，TraceIdHolder.set() 里同时 MDC.put() | 日志框架自动读（logback pattern 里配 %X{traceId}），代码里没有显式读取
+测试类 | @Testcontainers | Redis 用途
+RateLimiterTest | ✅ | 真实执行 Lua 限流脚本
+TokenBlacklistTest | ✅ | 黑名单 add/isBlacklisted + TTL 自动过期
+SignVerifyTest | ✅ | nonce 防重放（SETNX 语义）
+JwtServiceTest | ❌ | 不依赖外部组件，纯 JWT 编解码

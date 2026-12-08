@@ -95,17 +95,16 @@ public class SignVerifyFilter implements GlobalFilter, Ordered {
             log.debug("[sign] X-Body-Hash not provided, default to SHA256(empty)={}", bodyHash);
         }
 
-        // 5) 校验
+        // 5) 校验（委托 SignVerifier，包含时间窗 + nonce 防重放 + 恒定时间比对）
         try {
-            String signStr = request.getMethod().name().toUpperCase()
-                    + request.getURI().getPath()
-                    + timestampHeader + nonceHeader + bodyHash;
-            String expected = verifier.hmacSha256Base64(signStr, props.getAppSecret());
-
-            if (!constantTimeEquals(expected, signatureHeader)) {
-                log.warn("[sign] signature mismatch expected={} actual={}", expected, signatureHeader);
-                return writeUnauthorized(exchange, "Signature verification failed");
-            }
+            verifier.verifyWithBodyHash(
+                    request.getMethod().name(),
+                    request.getURI().getPath(),
+                    bodyHash,
+                    timestampHeader,
+                    nonceHeader,
+                    signatureHeader
+            );
             log.debug("[sign] verify passed path={}", request.getURI().getPath());
         } catch (SignVerifyException ex) {
             log.warn("[sign] verify failed: {}", ex.getMessage());
@@ -125,17 +124,6 @@ public class SignVerifyFilter implements GlobalFilter, Ordered {
         if (v instanceof Boolean b) return b;
         if (v instanceof String s) return Boolean.parseBoolean(s);
         return false;
-    }
-
-    /** 恒定时间字符串比对（防时序攻击）。 */
-    private boolean constantTimeEquals(String a, String b) {
-        if (a == null || b == null) return false;
-        if (a.length() != b.length()) return false;
-        int diff = 0;
-        for (int i = 0; i < a.length(); i++) {
-            diff |= a.charAt(i) ^ b.charAt(i);
-        }
-        return diff == 0;
     }
 
     private Mono<Void> writeUnauthorized(ServerWebExchange exchange, String message) {
