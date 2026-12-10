@@ -13,7 +13,7 @@ import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
  */
 @SpringBootApplication
 @ConfigurationPropertiesScan
-@MapperScan("com.example.gateway.auth.mapper")
+@MapperScan("com.example.gateway.auth")
 public class GatewayApplication {
 
     public static void main(String[] args) {

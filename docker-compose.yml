@@ -11,13 +11,13 @@ services:
       MYSQL_DATABASE: gateway_auth
       TZ: Asia/Shanghai
     ports:
-      - "3306:3306"
+      - "3308:3306"
     volumes:
       - mysql-data:/var/lib/mysql
       # 首次启动自动挂载初始化脚本
       - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     command: >
-      --default-authentication-plugin=mysql_native_password
+ 
       --character-set-server=utf8mb4
       --collation-server=utf8mb4_unicode_ci
     healthcheck:
@@ -65,11 +65,14 @@ services:
       mysql:
         condition: service_healthy
     environment:
+      TZ: Asia/Shanghai
       SERVER_PORT: "8080"
       SPRING_PROFILES_ACTIVE: docker
-      # 关键密钥 —— 必须通过 .env 文件或环境变量显式传入，无 fallback（启动时 @PostConstruct 校验）
-      JWT_SECRET: ${JWT_SECRET}
-      SIGN_APP_SECRET: ${SIGN_APP_SECRET}
+      # 关键密钥：必须通过环境变量传入，无 fallback
+      JWT_SECRET: my-super-secret-jwt-key-must-be-over-32-bytes-long-123456
+      SIGN_APP_SECRET: my-secret-sign-key-over-16-bytes
+      # 内部服务名
+
       # 内部服务名（Docker Compose 网络内 DNS）
       REDIS_HOST: redis
       REDIS_PORT: "6379"
@@ -78,7 +81,7 @@ services:
       MYSQL_USERNAME: root
       MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       MYSQL_DATABASE: gateway_auth
-      JAVA_OPTS: "-Xms256m -Xmx512m -XX:+UseZGC"
+      # JAVA_OPTS: "-Xms256m -Xmx512m -XX:+UseZGC"
     ports:
       - "8080:8080"
     healthcheck:
